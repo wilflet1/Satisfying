@@ -134,3 +134,7 @@ pub fn input_blocking(_cmd: InputCmd) -> Result<()> {
 pub fn launch(_target: &str, _args: Option<&str>) -> Result<()> {
     windows_only()
 }
+
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    None
+}

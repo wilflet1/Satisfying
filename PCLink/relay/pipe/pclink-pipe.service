@@ -1,0 +1,22 @@
+[Unit]
+Description=PCLink fast relay (TCP pipe 47900, UDP reflector + bounce 47901)
+After=network.target
+
+[Service]
+User=pclinkpipe
+Group=pclinkpipe
+ExecStart=/usr/bin/node /opt/pclink-pipe/relay-pipe.js
+Environment=PIPE_PORT=47900
+Environment=UDP_PORT=47901
+Environment=TURN_SECRET_FILE=/etc/pclink-turn.key
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StateDirectory=pclink-pipe
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

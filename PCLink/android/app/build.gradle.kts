@@ -16,6 +16,9 @@ android {
         targetSdk = 35
         versionCode = buildNumber
         versionName = "0.2.$buildNumber"
+        // Phones and tablets are 64-bit ARM; WebRTC's native code for the
+        // other three kinds would triple the download.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     // Every build must be signed with the same key or Android refuses the
@@ -49,6 +52,10 @@ android {
     }
 }
 
-// No AndroidX or third-party libraries: the app uses only the Android
-// framework and the Kotlin standard library.
-dependencies {}
+// No AndroidX: the Android framework, the Kotlin standard library and,
+// for the "WebRTC" live-screen setting, Google's WebRTC (a packaged build).
+// JUnit is for the unit tests only and never ships in the APK.
+dependencies {
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
+    testImplementation("junit:junit:4.13.2")
+}

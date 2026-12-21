@@ -3,6 +3,7 @@
 use crate::agent::Agent;
 use crate::link::{spawn_writer, Link};
 use crate::proto::{self, Frame, MsgExt};
+use crate::screen::VideoStream;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -34,7 +35,10 @@ pub async fn run(agent: Arc<Agent>, listener: TcpListener) -> Result<()> {
 
 /// A phone connection that came through the relay (see relay.rs). The
 /// address is left unspecified: UDP audio can't take this path.
-pub async fn handle_relayed(agent: Arc<Agent>, stream: tokio::io::DuplexStream) -> Result<()> {
+pub async fn handle_relayed<S>(agent: Arc<Agent>, stream: S) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let acceptor = TlsAcceptor::from(agent.identity.server_config()?);
     handle_conn(agent, acceptor, stream, SocketAddr::from(([0, 0, 0, 0], 0))).await
 }
@@ -112,6 +116,8 @@ async fn read_loop<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<()> {
     let mut closed = link.close_signal();
+    // Only this connection can control its encoder. Dropping the reader stops it.
+    let mut video = VideoStream::default();
     loop {
         let frame = tokio::select! {
             f = tokio::time::timeout(IDLE_TIMEOUT, proto::read_frame(r)) => match f {
@@ -127,19 +133,37 @@ async fn read_loop<R: tokio::io::AsyncRead + Unpin>(
                     tracing::warn!("{e:#}");
                 }
             }
-            Frame::Json(msg) => dispatch(agent, link, msg).await,
+            Frame::Json(msg) => dispatch(agent, link, &mut video, msg).await,
         }
     }
 }
 
-async fn dispatch(agent: &Arc<Agent>, link: &Arc<Link>, msg: Value) {
+async fn dispatch(agent: &Arc<Agent>, link: &Arc<Link>, video: &mut VideoStream, msg: Value) {
     match msg.t() {
         "res" => link.on_response(&msg),
         "req" => {
             let id = msg.u64_of("id").unwrap_or(0);
             let op = msg.str_of("op").unwrap_or("").to_string();
             let args = msg.get("args").cloned().unwrap_or(Value::Null);
-            if let Some(res) = agent.handle_inline(&op, &args) {
+            // A request the user made (not a widget's or the app's own
+            // polling) makes this the device the PC talks to.
+            if !matches!(op.as_str(), "screen.frame" | "usage.report" | "p2p.offer" | "status" | "status.get") {
+                agent.touch(link);
+            }
+            // Keep stream transitions in wire order, including rapid stop/start.
+            let inline = match op.as_str() {
+                "screen.start" => Some(video.start(link.clone(), &args)),
+                "screen.viewport" | "screen.stop" => Some(video.control(&op, &args)),
+                _ => agent.handle_inline(&op, &args),
+            };
+            if op.starts_with("screen.") && op != "screen.pointer" {
+                match &inline {
+                    Some(Ok(v)) => tracing::info!("{op} {args} -> ok {}", v.to_string().chars().take(200).collect::<String>()),
+                    Some(Err(e)) => tracing::warn!("{op} {args} -> error {e:#}"),
+                    None => {}
+                }
+            }
+            if let Some(res) = inline {
                 let _ = link.respond(id, res).await;
                 return;
             }
@@ -155,7 +179,13 @@ async fn dispatch(agent: &Arc<Agent>, link: &Arc<Link>, msg: Value) {
         }
         "ev" => {
             let ev = msg.str_of("ev").unwrap_or("");
-            agent.on_event(ev, msg.get("data").unwrap_or(&Value::Null));
+            let data = msg.get("data").unwrap_or(&Value::Null);
+            match ev {
+                "screen.ack" | "screen.key" => {
+                    let _ = video.control(ev, data);
+                }
+                _ => agent.on_event(ev, data),
+            }
         }
         "xfer_end" => link.on_xfer_end(&msg).await,
         "ping" => {

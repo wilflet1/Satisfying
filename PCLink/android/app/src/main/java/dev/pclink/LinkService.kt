@@ -72,8 +72,9 @@ class LinkService : Service(), Link.Handler {
                 stopSelf()
             }
             ACTION_RECONNECT -> {
-                current?.close()
-                kick()
+                // Closing sends TLS bytes: never on the main thread (that crashed the app).
+                val old = current
+                Thread { try { old?.close() } catch (_: Exception) {}; kick() }.start()
             }
         }
         return START_STICKY
@@ -149,6 +150,7 @@ class LinkService : Service(), Link.Handler {
                     welcome.str("mac")?.let { prefs.mac = it }
                     current = link
                     link.start(this)
+                    if (host == RELAY && prefs.transport != "server") tryTunnel(link, hello)
                     connected = true
                     backoff = 1000L
                     setState(null)
@@ -179,13 +181,49 @@ class LinkService : Service(), Link.Handler {
     override fun onEvent(link: Link, ev: String, data: JSONObject) = ops.onEvent(ev, data)
 
     override fun onClosed(link: Link, error: Throwable?) {
-        if (current === link) {
-            current = null
-            Speaker.stop()
-            Mic.stop(tellPc = false)
-            setState(if (running) "Disconnected. Reconnecting…" else null)
+        // Waits out a tunnel switch-over, so closing the old link doesn't
+        // look like a disconnect.
+        synchronized(swapLock) {
+            if (current === link) {
+                current = null
+                Speaker.stop()
+                Mic.stop(tellPc = false)
+                setState(if (running) "Disconnected. Reconnecting…" else null)
+            }
         }
         kick()
+    }
+
+    private val swapLock = Any()
+
+    /**
+     * On a relay link, tries a direct UDP tunnel to the PC in the background
+     * and, if it comes up, moves the connection onto it (the PC drops the
+     * relay link when the new one says hello). Any failure leaves the relay
+     * link as it was.
+     */
+    private fun tryTunnel(relayLink: Link, hello: JSONObject) {
+        val host = runCatching { java.net.URI(prefs.relayUrl).host }.getOrNull() ?: return
+        val room = prefs.relayRoom
+        Thread({
+            val (port, path) = P2p.open(relayLink, host, room) ?: return@Thread
+            if (!running || current !== relayLink) return@Thread
+            synchronized(swapLock) {
+                if (current !== relayLink) return@Thread
+                val link = try {
+                    Link.open(Relay.LOCAL_HOST, port, prefs.fingerprint, hello).first
+                } catch (e: Exception) {
+                    android.util.Log.i("PCLink.p2p", "tunnel link failed: ${e.message}")
+                    return@Thread
+                }
+                current = link
+                link.start(this)
+                android.util.Log.i("PCLink.p2p", "switched to the tunnel ($path)")
+                setState(null)
+                link.event("status", ops.statusJson())
+            }
+            try { relayLink.close() } catch (_: Exception) {}
+        }, "pclink-p2p").start()
     }
 
     // ----------------------------------------------------------- notification
@@ -202,7 +240,10 @@ class LinkService : Service(), Link.Handler {
         val link = current
         val title = when {
             link == null -> "PCLink"
-            link.viaRelay -> "Connected to ${link.pcName} (via relay)"
+            link.viaSlowRelay -> "Connected to ${link.pcName} (via relay)"
+            link.viaRelay && link.path == "direct" -> "Connected to ${link.pcName} (direct)"
+            link.viaRelay && link.path != "via server" -> "Connected to ${link.pcName} (${link.path})"
+            link.viaRelay -> "Connected to ${link.pcName} (fast relay)"
             else -> "Connected to ${link.pcName}"
         }
         val text = stateText ?: if (link != null) "Tap for controls" else "Not connected"
@@ -284,6 +325,7 @@ class LinkService : Service(), Link.Handler {
         fun changed() {
             val svc = instance
             if (svc != null) svc.setState(stateText) else for (l in listeners) l()
+            App.instance.let { ScreenWidget.kick(it); UsageWidget.kick(it) }
         }
 
         /** The connected link, or an exception with a readable message. */

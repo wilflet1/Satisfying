@@ -20,6 +20,8 @@ pub async fn start() -> Result<Running> {
 }
 
 pub async fn start_with(cfg: Config, background_tasks: bool) -> Result<Running> {
+    // Use physical pixels for monitor bounds, GDI capture and pointer input.
+    crate::platform::dpi_aware();
     let home = config::home_dir();
     let state = State::load_or_create()?;
     let identity = Identity::load_or_create(&home)?;
@@ -59,9 +61,11 @@ pub async fn start_with(cfg: Config, background_tasks: bool) -> Result<Running> 
             tracing::error!("local API stopped: {e}");
         }
     });
+    crate::p2p::session::start(agent.clone());
     if background_tasks {
         tokio::spawn(crate::server::beacon(agent.clone()));
         tokio::spawn(crate::relay::run(agent.clone()));
+        tokio::spawn(crate::relay::run_pipe(agent.clone()));
         agent.spawn_clipboard_watch();
     }
     tracing::info!(

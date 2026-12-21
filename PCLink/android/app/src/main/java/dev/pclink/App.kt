@@ -25,6 +25,9 @@ class App : Application() {
             ),
         )
         if (Prefs(this).paired) LinkService.start(this)
+        ScreenPage.refresh(this)
+        ScreenWidget.kick(this)
+        UsageWidget.kick(this)
     }
 
     companion object {

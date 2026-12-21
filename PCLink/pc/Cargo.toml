@@ -46,6 +46,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-util = { version = "0.7", features = ["io"] }
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+kcp = "0.5"
+socket2 = "0.5"
+webrtc = "0.12"
+bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.16"
@@ -72,9 +76,16 @@ windows = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Ole",
 ] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 
 [profile.release]

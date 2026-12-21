@@ -55,9 +55,90 @@ object Relay {
             "relay error ${r.status}"
         }
 
-    /** Opens a session to the PC and returns the local port that leads to it. */
+    /** Local ports that lead through the fast pipe rather than HTTPS requests. */
+    val fastPorts: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private const val PIPE_PORT = 47900
+
+    /**
+     * Opens a session to the PC and returns the local port that leads to it:
+     * through the fast TCP pipe on the relay's host when it answers, else
+     * through HTTPS requests (works on any network).
+     */
     fun open(base: String, room: String): Int {
         if (!base.startsWith("https://") && !base.startsWith("http://")) throw IOException("Unsupported relay address")
+        if (!room.matches(Regex("^[0-9a-f]{64}$"))) throw IOException("Bad relay room")
+        try {
+            return openPipe(java.net.URI(base).host ?: throw IOException("no host"), room)
+        } catch (e: Exception) {
+            // Fall through to HTTPS: the PC may be offline on the pipe, or the port blocked here.
+        }
+        return openHttp(base, room)
+    }
+
+    private fun pipeLine(s: java.io.InputStream): String {
+        val b = StringBuilder()
+        while (true) {
+            val c = s.read()
+            if (c < 0) throw IOException("fast relay closed")
+            if (c == '\n'.code) return b.toString().trim()
+            b.append(c.toChar())
+            if (b.length > 200) throw IOException("fast relay: header too long")
+        }
+    }
+
+    private fun openPipe(host: String, room: String): Int {
+        val remote = Socket()
+        remote.tcpNoDelay = true
+        remote.connect(java.net.InetSocketAddress(host, PIPE_PORT), 6_000)
+        try {
+            remote.soTimeout = 20_000
+            remote.getOutputStream().apply { write("PCLINK-PIPE 1 OPEN $room\n".toByteArray()); flush() }
+            val reply = pipeLine(remote.getInputStream())
+            if (reply != "OK") throw IOException(reply.removePrefix("ERR ").ifEmpty { "fast relay refused" })
+            remote.soTimeout = 0
+        } catch (e: Exception) {
+            remote.close()
+            throw e
+        }
+        val server = ServerSocket(0, 1, InetAddress.getByName(LOCAL_HOST))
+        server.soTimeout = 15_000
+        val port = server.localPort
+        fastPorts += port
+        thread(name = "pclink-pipe") {
+            val local = try {
+                server.accept()
+            } catch (e: IOException) {
+                remote.close()
+                fastPorts -= port
+                return@thread
+            } finally {
+                server.close()
+            }
+            local.tcpNoDelay = true
+            val pump = { from: Socket, to: Socket ->
+                try {
+                    val buf = ByteArray(64 * 1024)
+                    val i = from.getInputStream()
+                    val o = to.getOutputStream()
+                    while (true) {
+                        val n = i.read(buf)
+                        if (n < 0) break
+                        o.write(buf, 0, n)
+                        o.flush()
+                    }
+                } catch (_: IOException) {
+                }
+                try { from.close() } catch (_: IOException) {}
+                try { to.close() } catch (_: IOException) {}
+                fastPorts -= port
+            }
+            thread(name = "pclink-pipe-up") { pump(local, remote) }
+            pump(remote, local)
+        }
+        return port
+    }
+
+    private fun openHttp(base: String, room: String): Int {
         val r = call("$base?a=open&room=$room", "POST", readTimeout = 30_000)
         if (r.status != 200) throw IOException(errorOf(r))
         val session = JSONObject(String(r.body)).getString("session")

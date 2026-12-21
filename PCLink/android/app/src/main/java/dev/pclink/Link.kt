@@ -92,6 +92,10 @@ class Link private constructor(
     val isOpen: Boolean get() = !closed.get()
     /** Connected through the internet relay rather than directly. */
     val viaRelay: Boolean get() = host == Relay.LOCAL_HOST
+    /** Through the slow HTTPS relay (not the fast pipe or a UDP tunnel): keep video light there. */
+    val viaSlowRelay: Boolean get() = viaRelay && socket.port !in Relay.fastPorts && socket.port !in P2p.paths
+    /** How this link reaches the PC: "direct", "via server (UDP)" or "via server". */
+    val path: String get() = if (!viaRelay) "direct" else P2p.paths[socket.port] ?: "via server"
 
     fun start(h: Handler) {
         handler = h
@@ -228,7 +232,9 @@ class Link private constructor(
             "ev" -> {
                 val ev = msg.optString("ev")
                 val data = msg.optJSONObject("data") ?: JSONObject()
-                workers.execute { handler?.onEvent(this, ev, data) }
+                // Video frames must stay in order and only get queued: hand them over right here.
+                if (ev == "screen.video") ScreenPanel.dispatch(data)
+                else workers.execute { handler?.onEvent(this, ev, data) }
             }
             "xfer_end" -> onXferEnd(msg)
             "ping" -> try {

@@ -53,6 +53,15 @@ pub struct SpeakerSession {
     pub stats: Arc<audio::SendStats>,
     pub device: String,
     pub format: AudioFormat,
+    /** The phone connection it plays to: once that closes, it's over. */
+    pub link: std::sync::Weak<Link>,
+}
+
+/// A speaker session is only playing while the connection it was started on
+/// is still open (a phone that reconnects has a new connection and a new
+/// audio socket, so the old stream goes nowhere).
+pub fn session_live(link: &std::sync::Weak<Link>) -> bool {
+    link.upgrade().is_some_and(|l| !l.is_closed())
 }
 
 impl Drop for SpeakerSession {
@@ -105,7 +114,12 @@ pub struct Agent {
     pub state: Mutex<State>,
     pub identity: Identity,
     pub local_token: String,
-    pub link: RwLock<Option<Arc<Link>>>,
+    /// One link per connected device (phone, tablet...), the one used most
+    /// recently last: that's the device the PC sends things to.
+    pub links: RwLock<Vec<Arc<Link>>>,
+    /// Device ids in the order they were last used (most recent last). A
+    /// device reconnecting keeps its place: only real use moves it.
+    recent: Mutex<Vec<String>>,
     pub pairing: Mutex<Option<PairingOffer>>,
     pub notifications: Mutex<VecDeque<PhoneNotification>>,
     pub activity: Mutex<VecDeque<ActivityItem>>,
@@ -138,7 +152,8 @@ impl Agent {
             state: Mutex::new(state),
             identity,
             local_token,
-            link: RwLock::new(None),
+            links: RwLock::new(Vec::new()),
+            recent: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
             notifications: Mutex::new(VecDeque::new()),
             activity: Mutex::new(VecDeque::new()),
@@ -169,12 +184,28 @@ impl Agent {
         a.truncate(100);
     }
 
+    /// The device the PC talks to: the connected one used most recently.
     pub fn current_link(&self) -> Option<Arc<Link>> {
-        self.link
-            .read()
-            .unwrap()
-            .clone()
-            .filter(|l| !l.is_closed())
+        let recent = self.recent.lock().unwrap();
+        let rank = |l: &Arc<Link>| recent.iter().position(|d| *d == l.device_id).unwrap_or(0);
+        self.links.read().unwrap().iter().filter(|l| !l.is_closed()).max_by_key(|l| rank(l)).cloned()
+    }
+
+    /// Every connected device.
+    pub fn connected_links(&self) -> Vec<Arc<Link>> {
+        self.links.read().unwrap().iter().filter(|l| !l.is_closed()).cloned().collect()
+    }
+
+    /// The user is using `link`'s device: make it the one the PC talks to.
+    pub fn touch(&self, link: &Arc<Link>) {
+        let mut recent = self.recent.lock().unwrap();
+        if recent.last() == Some(&link.device_id) {
+            return;
+        }
+        recent.retain(|d| *d != link.device_id);
+        recent.push(link.device_id.clone());
+        drop(recent);
+        self.changed();
     }
 
     pub fn phone(&self) -> Result<Arc<Link>> {
@@ -233,7 +264,7 @@ impl Agent {
     pub fn shutdown(&self) {
         *self.speaker.lock().unwrap() = None;
         *self.mic.lock().unwrap() = None;
-        if let Some(l) = self.current_link() {
+        for l in self.connected_links() {
             l.close();
         }
     }
@@ -337,7 +368,7 @@ impl Agent {
         st.devices.retain(|d| d.id != id);
         st.save()?;
         drop(st);
-        if let Some(l) = self.current_link() {
+        for l in self.connected_links() {
             if l.device_id == id {
                 l.close();
             }
@@ -388,8 +419,23 @@ impl Agent {
     // Connection lifecycle
 
     pub fn attach(&self, link: Arc<Link>) {
-        if let Some(old) = self.link.write().unwrap().replace(link.clone()) {
-            old.close();
+        // A device reconnecting replaces its own old link; other devices stay.
+        let old: Vec<Arc<Link>> = {
+            let mut links = self.links.write().unwrap();
+            let (old, keep): (Vec<_>, Vec<_>) = links.drain(..).partition(|l| l.device_id == link.device_id || l.is_closed());
+            *links = keep;
+            links.push(link.clone());
+            old
+        };
+        // A new device counts as used; a known one reconnecting keeps its place.
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if !recent.contains(&link.device_id) {
+                recent.push(link.device_id.clone());
+            }
+        }
+        for l in old {
+            l.close();
         }
         let via = if Self::relayed(&link) { "through the relay".to_string() } else { format!("from {}", link.peer.ip()) };
         self.log("link", format!("{} connected {via}", link.device_name));
@@ -397,12 +443,23 @@ impl Agent {
     }
 
     pub fn detach(&self, link: &Arc<Link>) {
-        let mut cur = self.link.write().unwrap();
-        if cur.as_ref().map(|c| Arc::ptr_eq(c, link)).unwrap_or(false) {
-            *cur = None;
-            drop(cur);
-            *self.speaker.lock().unwrap() = None;
-            *self.mic.lock().unwrap() = None;
+        let links = self.links.write().unwrap();
+        drop(links);
+        let was_current = self.current_link().is_some_and(|l| Arc::ptr_eq(&l, link));
+        let mut links = self.links.write().unwrap();
+        if let Some(i) = links.iter().position(|l| Arc::ptr_eq(l, link)) {
+            links.remove(i);
+            drop(links);
+            // Speaker and mic belong to the device the PC was talking to.
+            {
+                let mut s = self.speaker.lock().unwrap();
+                if s.as_ref().is_some_and(|x| x.link.ptr_eq(&Arc::downgrade(link))) {
+                    *s = None;
+                }
+            }
+            if was_current {
+                *self.mic.lock().unwrap() = None;
+            }
             self.log("link", format!("{} disconnected", link.device_name));
             self.changed();
         }
@@ -465,8 +522,6 @@ impl Agent {
                 self.log("speaker", "phone stopped playback");
                 self.changed();
             }
-            "screen.ack" => crate::screen::ack(data["seq"].as_u64().unwrap_or(0)),
-            "screen.key" => crate::screen::request_keyframe(),
             "crash" => {
                 let report = data["report"].as_str().unwrap_or("").to_string();
                 tracing::warn!("phone app crashed:\n{report}");
@@ -630,12 +685,12 @@ impl Agent {
                 let id = args["id"].as_u64().ok_or_else(|| anyhow!("missing id"))?;
                 Ok(json!({"stopped": self.tasks.stop(id)}))
             }
-            "screen.start" => crate::screen::start_video(link.clone(), &args),
-            "screen.stop" => {
-                crate::screen::stop_video();
-                Ok(json!({}))
-            }
             "screen.frame" => tokio::task::spawn_blocking(move || crate::screen::frame(&args)).await?,
+            "usage.report" => crate::usage::report(self.clone()).await,
+            "p2p.offer" => crate::p2p::session::offer(self.clone(), &args).await,
+            "rtc.turn" => crate::p2p::turn::op(self.clone()).await,
+            "rtc.offer" => crate::rtc::offer(self.clone(), link.clone(), &args).await,
+            "rtc.stop" => crate::rtc::stop(link).await,
             "tasks.answer" => {
                 let id = args["id"].as_u64().ok_or_else(|| anyhow!("missing id"))?;
                 let option = args["option"].as_str().ok_or_else(|| anyhow!("missing option"))?;
@@ -677,7 +732,7 @@ impl Agent {
             "mem_used": sys.used_memory(),
             "mem_total": sys.total_memory(),
             "uptime": sysinfo::System::uptime(),
-            "speaker": self.speaker.lock().unwrap().is_some(),
+            "speaker": self.speaker_on(),
             "mic": self.mic_on(),
         })
     }
@@ -719,7 +774,7 @@ impl Agent {
                 "output": output,
             });
             me.log("action", format!("{} finished with code {code}", action.name));
-            if let Some(l) = me.current_link() {
+            for l in me.connected_links() {
                 let _ = l.event("action.done", result.clone()).await;
             }
             result
@@ -735,7 +790,12 @@ impl Agent {
     // Phone as speaker
 
     pub fn speaker_on(&self) -> bool {
-        self.speaker.lock().unwrap().is_some()
+        let mut s = self.speaker.lock().unwrap();
+        // Started on a connection that has since closed: it plays nowhere.
+        if s.as_ref().is_some_and(|x| !session_live(&x.link)) {
+            *s = None;
+        }
+        s.is_some()
     }
 
     pub async fn toggle_speaker(&self) -> Result<bool> {
@@ -868,6 +928,7 @@ impl Agent {
             stats: stats.clone(),
             device,
             format: fmt,
+            link: Arc::downgrade(&link),
         });
         self.changed();
 
@@ -916,7 +977,8 @@ impl Agent {
                         continue;
                     }
                     *me.clip_last.lock().unwrap() = text.clone();
-                    if let Some(l) = me.current_link() {
+                    for l in me.connected_links() {
+                        let text = text.clone();
                         rt.spawn(async move {
                             let _ = l.event("clip.changed", json!({"text": text})).await;
                         });
@@ -940,6 +1002,7 @@ impl Agent {
             "fingerprint": self.identity.fingerprint,
             "port": self.cfg.port,
             "connected": link.is_some(),
+            "connected_devices": self.connected_links().iter().map(|l| json!({"id": l.device_id, "name": l.device_name})).collect::<Vec<_>>(),
             "phone": link.as_ref().map(|l| json!({
                 "id": l.device_id,
                 "name": l.device_name,
@@ -1067,4 +1130,25 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+
+    fn link() -> Arc<Link> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        Arc::new(Link::new("p1".into(), "phone".into(), "192.168.1.5:1".parse().unwrap(), tx))
+    }
+
+    #[test]
+    fn speaker_session_ends_with_its_connection() {
+        let l = link();
+        let w = Arc::downgrade(&l);
+        assert!(session_live(&w), "open connection");
+        l.close();
+        assert!(!session_live(&w), "closed connection");
+        let gone = Arc::downgrade(&link());
+        assert!(!session_live(&gone), "dropped connection");
+    }
 }

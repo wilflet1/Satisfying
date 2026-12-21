@@ -69,6 +69,64 @@ Phone → PC: `battery`, `status`, `notif.posted {key, package, app, title, text
 PC → phone: `clip.changed {text}`, `action.done {job, name, code, ok, secs, output}`,
 `task.event {id, status, event}`, `ask.cancel {task, approval}` (answered elsewhere; drop that question).
 
+## PC screen
+
+The phone controls one H.264 stream per connection. Requests on that connection
+take effect in arrival order. Use a fresh positive integer `stream_id` for each
+start, including monitor swaps and reconnects. A successful start replaces the
+old stream. Closing the link stops capture.
+
+| Direction | Message | Fields and result |
+|---|---|---|
+| Phone → PC | request `screen.start` | `{stream_id, monitor, max_w, fps, bitrate}` → `{stream_id, monitor, monitors, source_w, source_h, w, h, roi_supported:true}` |
+| Phone → PC | request `screen.viewport` | `{stream_id, revision, x, y, w, h}` → `{}` |
+| PC → phone | event `screen.video` | `{stream_id, revision, rect:{x,y,w,h}, seq, w, h, keyframe, data}` |
+| Phone → PC | event `screen.ack` | `{stream_id, seq}` acknowledges through this sequence |
+| Phone → PC | event `screen.key` | `{stream_id}` requests a fresh keyframe |
+| Phone → PC | request `screen.stop` | `{stream_id}` → `{}` |
+| Phone → PC | request `screen.pointer` | `{monitor, x, y, action, dy?}` → `{}` |
+| Phone → PC | request `screen.frame` | Independent JPEG snapshot, `{monitor, max_w, quality}` → `{jpeg, w, h, t, monitors}` |
+
+Monitor indices start at 0 (primary). Each start enumerates displays again.
+If the requested index is unavailable the PC returns the actual index 0.
+Use that index for subsequent pointer requests. `monitors` is the display count.
+`source_w,source_h` give the entire monitor size in physical pixels. The start
+reply's `w,h` describe the initial full-monitor video. The PC accepts `max_w`
+from 320 to 3840 pixels, `fps` from 5 to 60, and `bitrate` in bits per second
+from 300000 to 20000000, clamping to those ranges.
+
+Revision 0 covers the entire monitor. Send increasing integer revisions from 1.
+The viewport is a normalized top-left origin and positive extent within [0,1]
+on each axis. `{x:0,y:0,w:1,h:1}` restores the full monitor. The phone includes
+any desired overscan. The PC rounds the edges to monitor pixels and uses the
+latest accepted revision at capture time. Older or duplicate revisions have no
+effect. Invalid or unencodable rectangles return a request error and leave the
+previous viewport intact.
+
+Frame `rect` reports the actual normalized capture rectangle. Place each frame
+using its own rectangle, since older captures can arrive after a viewport reply.
+Frame `w,h` are encoded pixel dimensions and can change during a stream. Width
+is the smaller of the crop width and negotiated maximum, rounded down to even.
+Height follows the crop aspect ratio with even rounding. Neither dimension is
+upscaled. The encoder also limits the long and short sides to 3840 and 2160
+pixels respectively, scaling both together when needed.
+
+`data` is one base64 H.264 Annex B access unit. The first frame and the first
+frame after a crop change are keyframes, including pans at unchanged dimensions.
+`keyframe` is a boolean. `seq` starts at 1 and continues across revisions.
+Acknowledge received frames promptly, including discarded frames for the current
+stream. The PC allows three outstanding frames. Request a keyframe after losing
+decoder state. Ignore events for old streams. The PC ignores stale controls and
+replies `{}` to stale stop and viewport requests.
+
+Pointer `x,y` always span the full monitor from 0 to 1, independent of the crop.
+Actions are `move`, `click`, `double`, `right`, `down`, `up`, and `scroll` (with `dy`).
+
+For older PCs, absent `roi_supported` means the phone should zoom locally,
+assume a full frame and use `w,h` when source dimensions are absent. Older
+phones can omit `stream_id` at start and on subsequent controls. Such streams
+return a null ID and only accept untagged controls.
+
 ## Speaker stream
 
 UDP from the PC to the port returned by `audio.start`. Each packet:

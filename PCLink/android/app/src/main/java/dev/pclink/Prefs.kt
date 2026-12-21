@@ -54,6 +54,21 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("mirror_notifs", true)
         set(v) = sp.edit().putBoolean("mirror_notifs", v).apply()
 
+    /** Show the live PC screen as the last page of the app (Settings / Quick Settings tile). */
+    var screenPage: Boolean
+        get() = sp.getBoolean("screen_page", false)
+        set(v) = sp.edit().putBoolean("screen_page", v).apply()
+
+    /** How the live screen reaches the PC: "tunnel" (direct UDP), "webrtc" or "server". */
+    var transport: String
+        get() = sp.getString("transport", "tunnel") ?: "tunnel"
+        set(v) = sp.edit().putString("transport", v).apply()
+
+    /** One-finger drag on the PC screen: "mouse" (left-button drag) or "phone" (scrolls, like an app). */
+    var touchMode: String
+        get() = sp.getString("touch_mode", "mouse") ?: "mouse"
+        set(v) = sp.edit().putString("touch_mode", v).apply()
+
     val paired: Boolean get() = token.isNotEmpty() && fingerprint.isNotEmpty()
 
     fun rememberHost(host: String) {

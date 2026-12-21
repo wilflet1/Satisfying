@@ -222,9 +222,108 @@ fn tunnel(base: String, session: String) -> tokio::io::DuplexStream {
     theirs
 }
 
+// ---------------------------------------------------------------- fast pipe
+
+/// TCP port of the fast relay (`relay/pipe/relay-pipe.js`), on the same host as relay.php.
+pub const PIPE_PORT: u16 = 47900;
+
+/// The fast relay's host: the HTTPS relay's host name.
+pub fn pipe_host(base: &str) -> Option<String> {
+    let rest = base.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+pub(crate) async fn pipe_connect(host: &str) -> Result<tokio::net::TcpStream> {
+    let s = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host, PIPE_PORT)))
+        .await
+        .context("fast relay: connect timed out")??;
+    s.set_nodelay(true)?;
+    Ok(s)
+}
+
+/// Reads one header line (up to 200 bytes) byte by byte, so nothing after it is consumed.
+async fn pipe_line<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let b = r.read_u8().await.context("fast relay closed")?;
+        if b == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).trim().to_string());
+        }
+        line.push(b);
+        if line.len() > 200 {
+            bail!("fast relay: header too long");
+        }
+    }
+}
+
+/// Keeps a control connection open on the fast relay and hands each phone
+/// session to the normal connection handler over its own TCP connection.
+/// Runs beside [run]: the phone tries this first and falls back to HTTPS.
+pub async fn run_pipe(agent: Arc<Agent>) {
+    let Some(base) = endpoint(&agent.cfg.relay) else { return };
+    let Some(host) = pipe_host(&base) else { return };
+    let room = agent.state.lock().unwrap().relay_room.clone();
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        match pipe_wait(&agent, &host, &room).await {
+            Ok(()) => backoff = Duration::from_secs(2),
+            Err(e) => {
+                tracing::debug!("fast relay: {e:#}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
+async fn pipe_wait(agent: &Arc<Agent>, host: &str, room: &str) -> Result<()> {
+    let mut ctl = pipe_connect(host).await?;
+    ctl.write_all(format!("PCLINK-PIPE 1 WAIT {room}\n").as_bytes()).await?;
+    if pipe_line(&mut ctl).await? != "OK" {
+        bail!("fast relay refused the room");
+    }
+    tracing::info!("[relay] fast relay connected");
+    loop {
+        // PINGs come every 25 s; silence for much longer means a dead connection.
+        let line = tokio::time::timeout(Duration::from_secs(70), pipe_line(&mut ctl))
+            .await
+            .context("fast relay went quiet")??;
+        if line == "PING" {
+            continue;
+        }
+        let Some(sid) = line.strip_prefix("SESSION ") else { continue };
+        if sid.len() != 32 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let (agent, host, sid) = (agent.clone(), host.to_string(), sid.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = pipe_accept(agent, &host, &sid).await {
+                tracing::info!("fast relayed connection: {e:#}");
+            }
+        });
+    }
+}
+
+async fn pipe_accept(agent: Arc<Agent>, host: &str, sid: &str) -> Result<()> {
+    let mut data = pipe_connect(host).await?;
+    data.write_all(format!("PCLINK-PIPE 1 ACCEPT {sid}\n").as_bytes()).await?;
+    if pipe_line(&mut data).await? != "OK" {
+        bail!("fast relay: session gone");
+    }
+    crate::server::handle_relayed(agent, data).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_hosts() {
+        assert_eq!(pipe_host("https://agentrelay.cangocode.com/relay.php").as_deref(), Some("agentrelay.cangocode.com"));
+        assert_eq!(pipe_host("https://r.example:8443/x").as_deref(), Some("r.example"));
+        assert_eq!(pipe_host("nonsense"), None);
+    }
 
     #[test]
     fn endpoints() {

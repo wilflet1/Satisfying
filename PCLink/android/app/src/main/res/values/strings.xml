@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_screen_description">Your PC\'s screen. Make it fill a home-screen page; tap it for the live, touchable view.</string>
+    <string name="widget_usage_description">Usage against limits: Claude, Codex, your server and PCLink\'s relay. Make it fill a home-screen page.</string>
+</resources>

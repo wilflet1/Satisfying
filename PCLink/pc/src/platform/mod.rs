@@ -8,6 +8,8 @@ use anyhow::{bail, Context, Result};
 mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
+#[cfg(windows)]
+pub mod gpu;
 
 #[cfg(not(windows))]
 mod other;

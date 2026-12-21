@@ -24,7 +24,13 @@ class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var root: LinearLayout
     private var discovery: Discovery? = null
-    private val listener: () -> Unit = { runOnUiThread { render() } }
+    private val listener: () -> Unit = { runOnUiThread { render(); panel?.onLinkChanged() } }
+    /** The PC screen as the last page (when turned on): home | PC screen. */
+    private var pager: SwipePager? = null
+    private var panel: ScreenPanel? = null
+    private lateinit var home: View
+    private var resumed = false
+    private val screenListener: () -> Unit = { runOnUiThread { setupPager(); render() } }
     private var actionsBox: LinearLayout? = null
     private var speakerReadout: TextView? = null
     private val readoutTick = object : Runnable {
@@ -55,16 +61,93 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         root = Ui.page(this)
+        home = root.parent as View
+        setupPager()
         handlePairLink(intent)
+        openScreenIfAsked(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handlePairLink(intent)
+        openScreenIfAsked(intent)
+    }
+
+    /** Back from the PC screen goes to the phone's home screen (opened from the widget). */
+    private var fromWidget = false
+
+    private fun openScreenIfAsked(intent: Intent?) {
+        if (intent?.getBooleanExtra(ScreenPage.EXTRA_OPEN, false) != true) return
+        fromWidget = intent.getBooleanExtra(ScreenPage.EXTRA_FROM_WIDGET, false)
+        intent.removeExtra(ScreenPage.EXTRA_OPEN)
+        val p = pager
+        if (p != null) p.post { p.show(1, animate = false) }
+        else {
+            fromWidget = false
+            startActivity(Intent(this, ScreenActivity::class.java))
+        }
+    }
+
+    /** Adds or removes the PC screen page to match the setting. */
+    private fun setupPager() {
+        val on = ScreenPage.isOn(this)
+        if (on && pager == null) {
+            (home.parent as? android.view.ViewGroup)?.removeView(home)
+            val p = ScreenPanel(this)
+            panel = p
+            pager = SwipePager(this, home, p).apply { onPageChanged = { updateStreaming() } }
+            setContentView(pager)
+        } else if (!on && pager != null) {
+            panel?.destroy()
+            panel = null
+            pager?.removeAllViews()
+            pager = null
+            setContentView(home)
+        }
+        updateStreaming()
+    }
+
+    /** Stream only while the PC screen page is showing and the app is in front. */
+    private fun updateStreaming() {
+        val onScreen = pager?.page == 1
+        panel?.setActive(resumed && onScreen)
+        // The PC screen is wide: show it in landscape; the rest of the app as usual.
+        requestedOrientation = if (onScreen) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Keep the current page across a rotation (SwipePager re-lays itself out on resize).
+        pager?.let { p -> p.post { p.show(p.page, animate = false) } }
+    }
+
+    @Deprecated("Back from the PC screen page returns home")
+    override fun onBackPressed() {
+        if (panel?.closeSpecialKeys() == true) return
+        val p = pager
+        if (fromWidget && p != null && p.page == 1) {
+            // Came from the home-screen widget: go back there, leaving PCLink on its home page.
+            fromWidget = false
+            p.show(0, animate = false)
+            moveTaskToBack(true)
+            return
+        }
+        if (p?.back() == true) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        panel?.destroy()
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        ScreenPage.listeners += screenListener
+        setupPager()
         visible = true
         root.post(readoutTick)
         // Self-update: at launch and whenever the app returns to the front.
@@ -82,6 +165,11 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        resumed = false
+        ScreenPage.listeners -= screenListener
+        updateStreaming()
+        // Leaving PCLink (likely to the home screen): let the widget refresh right away.
+        ScreenWidget.kick(this)
         visible = false
         root.removeCallbacks(readoutTick)
         LinkService.listeners -= listener
@@ -271,7 +359,7 @@ class MainActivity : Activity() {
         quick.addView(
             Ui.grid(this, listOf(
                 Ui.button(this, "📁 PC files") { startActivity(Intent(this, PcFilesActivity::class.java)) },
-                Ui.button(this, "🖥 View PC screen") { startActivity(Intent(this, ScreenActivity::class.java)) },
+                Ui.button(this, "🖥 View PC screen") { pager?.show(1) ?: startActivity(Intent(this, ScreenActivity::class.java)) },
                 Ui.button(this, "🖱 Touchpad & keys") { startActivity(Intent(this, RemoteActivity::class.java)) },
                 Ui.button(this, "📋 Send clipboard") { startActivity(ClipSendActivity.intent(this)) },
                 Ui.button(this, "⬆ Send files") { pickFiles() },
@@ -381,6 +469,35 @@ class MainActivity : Activity() {
             text = "Mirror notifications to the PC"
             isChecked = prefs.mirrorNotifications
             setOnCheckedChangeListener { _, on -> prefs.mirrorNotifications = on }
+        })
+        card.addView(Switch(this).apply {
+            text = "PC screen as the last page (swipe left to it, Back to return)"
+            isChecked = ScreenPage.isOn(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> if (on != ScreenPage.isOn(this@MainActivity)) ScreenPage.set(this@MainActivity, on) }
+        })
+        card.addView(Ui.text(this, "Connection for the live screen", 15f, bold = true))
+        card.addView(android.widget.RadioGroup(this).apply {
+            val options = listOf(
+                "tunnel" to "Direct tunnel",
+                // Video only: taps, files and the rest keep using the tunnel.
+                "webrtc" to "WebRTC (screen video; falls back to the tunnel)",
+                "server" to "Server only",
+            )
+            for ((key, label) in options) {
+                addView(android.widget.RadioButton(this@MainActivity).apply {
+                    id = android.view.View.generateViewId()
+                    text = label
+                    tag = key
+                    isChecked = prefs.transport == key
+                })
+            }
+            setOnCheckedChangeListener { group, checked ->
+                val key = group.findViewById<android.view.View>(checked)?.tag as? String ?: return@setOnCheckedChangeListener
+                if (key != prefs.transport) {
+                    prefs.transport = key
+                    LinkService.reconnect(this@MainActivity)
+                }
+            }
         })
         card.addView(Ui.button(this, "Reconnect") { LinkService.reconnect(this) })
         card.addView(Ui.button(this, "Unpair from ${prefs.pcName}") {

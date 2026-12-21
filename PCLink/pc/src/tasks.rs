@@ -444,10 +444,13 @@ impl Agent {
             t.events.drain(..excess);
             (ev, t.summary.status.clone())
         });
-        if let (Some((ev, status)), Some(l)) = (ev, self.current_link()) {
-            tokio::spawn(async move {
-                let _ = l.event("task.event", json!({"id": id, "status": status, "event": ev})).await;
-            });
+        if let Some((ev, status)) = ev {
+            for l in self.connected_links() {
+                let (ev, status) = (ev.clone(), status.clone());
+                tokio::spawn(async move {
+                    let _ = l.event("task.event", json!({"id": id, "status": status, "event": ev})).await;
+                });
+            }
         }
     }
 

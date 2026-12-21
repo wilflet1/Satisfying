@@ -140,6 +140,9 @@ fn named_key(name: &str) -> Result<enigo::Key> {
         "end" => End,
         "pageup" => PageUp,
         "pagedown" => PageDown,
+        "insert" | "ins" => Insert,
+        "printscreen" | "prtsc" => PrintScr,
+        
         "ctrl" | "control" => Control,
         "shift" => Shift,
         "alt" => Alt,
@@ -883,4 +886,26 @@ fn open_playback(
     };
     stream.play()?;
     Ok(stream)
+}
+
+/// The mouse pointer's desktop position, if it is showing.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+    let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut ci).ok()? };
+    (ci.flags.0 & CURSOR_SHOWING.0 != 0).then_some((ci.ptScreenPos.x, ci.ptScreenPos.y))
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    /// Every key the phone's PC keys panel sends.
+    #[test]
+    fn pc_keys_panel_names_are_known() {
+        for k in [
+            "esc", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "delete", "tab", "home", "end",
+            "pageup", "pagedown", "insert", "backspace", "up", "down", "left", "right", "enter", "space", "printscreen", "c",
+        ] {
+            assert!(super::named_key(k).is_ok(), "{k}");
+        }
+    }
 }

@@ -220,6 +220,12 @@ async fn phone_and_pc_end_to_end() {
     assert!(tokio_rustls::TlsConnector::from(bad_cfg).connect(name, tcp).await.is_err());
 
     // --- Phone → PC requests.
+    // --- Direct connection offer: the PC answers with its own addresses
+    // (at least its LAN one) and starts punching in the background.
+    let offer = phone.request("p2p.offer", json!({"sid": "00000000000000aa", "candidates": {"addrs": ["127.0.0.1:9"]}})).await;
+    let addrs = offer["data"]["candidates"]["addrs"].as_array().unwrap_or_else(|| panic!("{offer}"));
+    assert!(!addrs.is_empty(), "{offer}");
+
     let roots = phone.request("fs.roots", json!({})).await;
     let root_path = roots["data"][0]["path"].as_str().unwrap().to_string();
     let listing = phone.request("fs.list", json!({"path": root_path})).await;
@@ -323,8 +329,36 @@ async fn phone_and_pc_end_to_end() {
     let err = api_async(port, token.clone(), "POST", "/api/phone", json!({"op": "bogus"})).await.unwrap_err();
     assert!(err.contains("unsupported"), "{err}");
 
+    // --- A second device (a tablet) connects alongside, not instead.
+    let offer = agent.start_pairing();
+    let code2 = offer["code"].as_str().unwrap().to_string();
+    let (_, reply) = FakePhone::connect(addr, &fp, json!({"t": "pair", "code": code2, "device_id": "p2", "device_name": "Tablet"})).await;
+    let tablet_token = reply["token"].as_str().unwrap().to_string();
+    let (tablet, welcome) = FakePhone::connect(addr, &fp, json!({"t": "hello", "device_id": "p2", "device_name": "Tablet", "token": tablet_token, "protocol": 1})).await;
+    assert_eq!(welcome.t(), "welcome", "{welcome}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = api_async(port, token.clone(), "GET", "/api/status", json!({})).await.unwrap();
+    assert_eq!(status["phone"]["id"], "p2", "the newest device is the one the PC talks to");
+    assert_eq!(status["connected_devices"].as_array().map(|a| a.len()), Some(2), "{status}");
+    // The first phone is still connected, and using it makes it the one again.
+    let roots = phone.request("fs.roots", json!({})).await;
+    assert_eq!(roots["ok"], true, "{roots}");
+    let status = api_async(port, token.clone(), "GET", "/api/status", json!({})).await.unwrap();
+    assert_eq!(status["phone"]["id"], "p1");
+    // A device reconnecting in the background doesn't take over.
+    let (tablet, _) = FakePhone::connect(addr, &fp, json!({"t": "hello", "device_id": "p2", "device_name": "Tablet", "token": tablet_token, "protocol": 1})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = api_async(port, token.clone(), "GET", "/api/status", json!({})).await.unwrap();
+    assert_eq!(status["phone"]["id"], "p1", "a reconnect is not use");
+    // The tablet still works too (and using it makes it current again).
+    assert_eq!(tablet.request("fs.roots", json!({})).await["ok"], true);
+
     // --- Forgetting the device drops the link.
     api_async(port, token.clone(), "POST", "/api/devices/forget", json!({"id": "p1"})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = api_async(port, token.clone(), "GET", "/api/status", json!({})).await.unwrap();
+    assert_eq!(status["phone"]["id"], "p2", "only the forgotten device is dropped");
+    api_async(port, token.clone(), "POST", "/api/devices/forget", json!({"id": "p2"})).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let status = api_async(port, token.clone(), "GET", "/api/status", json!({})).await.unwrap();
     assert_eq!(status["connected"], false);
