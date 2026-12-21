@@ -132,6 +132,7 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             Ui.button(activity, "Tab") { key("tab") },
             Ui.button(activity, "Win") { key("win") },
             Ui.button(activity, "C-A-Del") { key("delete", "ctrl", "alt") },
+            reloadShortcut(),
             swap,
             Ui.button(activity, touchLabel()) { b ->
                 touchMode = when (touchMode) { "mouse" -> "phone"; "phone" -> "pan"; else -> "mouse" }
@@ -143,7 +144,7 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
                     else -> "One-finger drag moves the mouse"
                 })
             },
-        ).onEach { it.slim() }, perRow = 7))
+        ).onEach { it.slim() }, perRow = 8))
         addView(keys, LayoutParams(1, 1))
         view = ScreenView(activity)
         addView(view, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
@@ -434,6 +435,17 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         }
     }
 
+    private fun reloadShortcut() = Ui.button(activity, "C-S-R") {
+        // This fixed chord must not pick up a latched Alt or Win.
+        heldMods.clear()
+        refreshMods()
+        key("r", "ctrl", "shift")
+    }.apply {
+        contentDescription = "Ctrl+Shift+R"
+        tooltipText = contentDescription
+        setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+    }
+
     private fun buildPcKeys(): LinearLayout {
         fun k(label: String, name: String) = Ui.button(activity, label) { key(name) }.apply { compact() }
         fun mod(name: String) = Ui.button(activity, name.replaceFirstChar { it.uppercase() }) {
@@ -446,11 +458,15 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             k("Tab", "tab"), k("Home", "home"), k("End", "end"), k("PgUp", "pageup"), k("PgDn", "pagedown"), k("Ins", "insert"), k("\u232B", "backspace"),
             mod("ctrl"), mod("alt"), mod("shift"), mod("win"), k("\u2191", "up"), k("Enter", "enter"),
             Ui.button(activity, "abc") { showPhoneKeyboard() }.apply { compact() },
+        )
+        val bottom = listOf(
             k("Space", "space"), Ui.button(activity, "\u2715") { pcKeys.visibility = GONE; heldMods.clear(); refreshMods() }.apply { compact() },
             k("PrtSc", "printscreen"), k("\u2190", "left"), k("\u2193", "down"), k("\u2192", "right"),
+            reloadShortcut().apply { compact(); text = "Ctrl+\nShift+R" },
             Ui.button(activity, "Ctrl+Alt+Del") { key("delete", "ctrl", "alt") }.apply { compact() },
         )
         return Ui.grid(activity, rows, perRow = 7).apply {
+            addView(Ui.grid(activity, bottom, perRow = bottom.size))
             visibility = GONE
             setBackgroundColor(Color.rgb(24, 24, 24))
         }
@@ -462,6 +478,7 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             textSize = 12f
             isSingleLine = true; isAllCaps = false
+            setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             setPadding(0, Ui.dp(context, 2), 0, Ui.dp(context, 2))
         }
     }
