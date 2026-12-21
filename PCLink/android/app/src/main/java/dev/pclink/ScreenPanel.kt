@@ -201,7 +201,14 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
                 val l = LinkService.await(activity.applicationContext)
                 link = l
                 rtc?.let { r -> rtc = null; r.stop() }
-                if (prefs.transport == "webrtc" && !l.viaSlowRelay && startRtc(l, mon, id)) return@execute
+                // Automatic: the direct connection carries the video itself; without
+                // one, WebRTC; the server only when WebRTC can't connect either.
+                val tryRtc = when (prefs.transport) {
+                    "webrtc" -> true
+                    "server" -> false
+                    else -> l.path != "direct"
+                }
+                if (tryRtc && startRtc(l, mon, id)) return@execute
                 if (streamId != id) return@execute
                 val dm = resources.displayMetrics
                 // The whole monitor at full 2K all the time: zooming in shows real PC

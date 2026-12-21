@@ -478,9 +478,9 @@ class MainActivity : Activity() {
         card.addView(Ui.text(this, "Connection for the live screen", 15f, bold = true))
         card.addView(android.widget.RadioGroup(this).apply {
             val options = listOf(
-                "tunnel" to "Direct tunnel",
+                "tunnel" to "Automatic: direct, then WebRTC, then server",
                 // Video only: taps, files and the rest keep using the tunnel.
-                "webrtc" to "WebRTC (screen video; falls back to the tunnel)",
+                "webrtc" to "WebRTC always (screen video)",
                 "server" to "Server only",
             )
             for ((key, label) in options) {
