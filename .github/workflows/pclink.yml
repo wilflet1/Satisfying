@@ -7,9 +7,10 @@ on:
     paths: ["PCLink/**", ".github/workflows/pclink.yml"]
   workflow_dispatch:
 
-# The run number is the build number both apps use to detect updates.
+# "1" + the run number is the build number both apps use to detect updates
+# (the prefix lifts it past older builds numbered up to 52).
 env:
-  PCLINK_BUILD: ${{ github.run_number }}
+  PCLINK_BUILD: "1${{ github.run_number }}"
   PCLINK_REPO: ${{ github.repository }}
 
 jobs:
