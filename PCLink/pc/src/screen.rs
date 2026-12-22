@@ -1,6 +1,7 @@
 //! Remote desktop: H.264 viewport streaming, JPEG snapshots and pointer
 //! input normalized to the entire selected monitor.
 
+use crate::input::Action;
 use crate::platform::{self, InputCmd};
 use anyhow::{anyhow, Result};
 use base64::Engine;
@@ -80,25 +81,44 @@ mod frame_crop_tests {
     }
 }
 
-/// `{monitor, x, y (0..1), action: move|click|right|double|down|up|scroll, dy}`.
-pub fn pointer(args: &Value) -> Result<Value> {
-    let m = monitor(args)?;
+/// `{monitor, x, y (0..1), action: move|click|right|double|down|up|scroll, dy, hold}`.
+pub fn pointer(args: &Value) -> Result<Action> {
+    pointer_on(&monitor(args)?, args)
+}
+
+fn pointer_on(m: &platform::Monitor, args: &Value) -> Result<Action> {
     let f = |k: &str| args[k].as_f64().unwrap_or(0.5).clamp(0.0, 1.0);
     let x = m.x + (f("x") * (m.width - 1) as f64).round() as i32;
     let y = m.y + (f("y") * (m.height - 1) as f64).round() as i32;
-    platform::set_cursor(x, y)?;
-    let click = |button: &str, double| platform::input_blocking(InputCmd::Click { button: button.into(), double });
-    match args["action"].as_str().unwrap_or("move") {
-        "move" => Ok(()),
+    let click = |button: &str, double| Some(InputCmd::Click { button: button.into(), double });
+    let left = |down| Some(InputCmd::Button { button: "left".into(), down });
+    let cmd = match args["action"].as_str().unwrap_or("move") {
+        "move" => None,
         "click" => click("left", false),
         "double" => click("left", true),
         "right" => click("right", false),
-        "down" => platform::input_blocking(InputCmd::Button { button: "left".into(), down: true }),
-        "up" => platform::input_blocking(InputCmd::Button { button: "left".into(), down: false }),
-        "scroll" => platform::input_blocking(InputCmd::Scroll { dx: 0, dy: args["dy"].as_i64().unwrap_or(0) as i32 }),
-        other => Err(anyhow!("unknown pointer action {other}")),
-    }?;
-    Ok(json!({}))
+        "down" => left(true),
+        "up" => left(false),
+        "scroll" => Some(InputCmd::Scroll { dx: 0, dy: args["dy"].as_i64().unwrap_or(0) as i32 }),
+        other => return Err(anyhow!("unknown pointer action {other}")),
+    };
+    // `hold`: the phone keeps saying the button is down, so it may time out.
+    Ok(Action::At { x, y, cmd, expires: args["hold"].as_bool().unwrap_or(false) })
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn maps_to_the_monitor() {
+        let m = platform::Monitor { index: 1, primary: false, x: -1920, y: 100, width: 1920, height: 1080 };
+        let args = json!({"x": 1.0, "y": 0.0, "action": "down", "hold": true});
+        let Ok(Action::At { x, y, cmd, expires }) = pointer_on(&m, &args) else { panic!() };
+        assert_eq!((x, y, expires), (-1, 100, true));
+        assert!(matches!(cmd, Some(InputCmd::Button { down: true, .. })));
+        assert!(pointer_on(&m, &json!({"action": "fly"})).is_err());
+    }
 }
 
 // ---------------------------------------------------------------- video

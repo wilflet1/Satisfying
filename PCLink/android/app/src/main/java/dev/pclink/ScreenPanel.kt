@@ -75,11 +75,42 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
     /** Asks the decoder thread to let go of the video view (WebRTC draws into it). */
     @Volatile private var dropDecoder = false
     private val keys: EditText
-    /** The PC keys panel (F1-F12, arrows, Home/End, sticky Ctrl/Alt/Shift/Win). */
-    private val pcKeys: LinearLayout
-    /** Modifiers tapped on the PC keys panel, held for the next key. */
-    private val heldMods = linkedSetOf<String>()
-    private val modButtons = HashMap<String, Button>()
+    /** The PC's own keys (F1-F12, arrows, Ctrl...), each held as long as a finger is on it. */
+    private val pcKeys: KeysPanel
+    /** The keys that are down. */
+    private val holder = KeyHolder(object : KeyHolder.Out {
+        override val holds get() = LinkService.current?.holdsKeys == true
+        override fun down(key: String) = input("kind" to "keydown", "key" to key)
+        override fun up(key: String) = input("kind" to "keyup", "key" to key)
+        override fun tap(key: String, mods: List<String>) = input("kind" to "key", "key" to key, "modifiers" to org.json.JSONArray(mods))
+        override fun changed() = pcKeys.refresh()
+    }) { SystemClock.uptimeMillis() }
+    /** The left button is down on the PC (a drag). */
+    private var dragging = false
+    /** Taps and keys on their way to the PC: op and arguments. */
+    private val pipe = InputPipe<Pair<String, JSONObject>>(
+        sender,
+        viaLink = { n, (op, args), again ->
+            val l = LinkService.current
+            // Only the connection the WebRTC session belongs to knows its numbers.
+            if (l != null && !(again && l !== link)) l.post(op, args.put("n", n))
+        },
+        viaChannel = { n, (op, args) -> rtc?.send(op, args.put("n", n)) == true },
+    )
+    /** Twice a second while active: a dead channel, and what's still held. */
+    private val beat = object : Runnable {
+        private var odd = false
+        override fun run() {
+            pipe.check()
+            followKeyboard()
+            odd = !odd
+            val held = holder.held()
+            if (odd && (held.isNotEmpty() || dragging) && LinkService.current?.holdsKeys == true) {
+                input("kind" to "hold", "keys" to org.json.JSONArray(held), "pointer" to dragging)
+            }
+            postDelayed(this, 500)
+        }
+    }
     private val swap: Button
 
     init {
@@ -106,9 +137,9 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
                     if (t.isEmpty()) key("backspace") else t.removePrefix(" ").takeIf { it.isNotEmpty() }?.let { typed ->
                         when {
                             typed == "\n" -> key("enter")
-                            // Ctrl/Alt/Win held on the PC keys panel: send a shortcut (Ctrl+C...).
-                            heldMods.isNotEmpty() && typed.length == 1 -> key(typed.lowercase())
-                            else -> input("kind" to "text", "text" to typed)
+                            // Ctrl/Alt/Shift/Win held above the keyboard: a shortcut (Ctrl+C...).
+                            holder.anyMod && typed.length == 1 -> key(typed.lowercase())
+                            else -> { input("kind" to "text", "text" to typed); holder.acted() }
                         }
                     }
                     removeTextChangedListener(this)
@@ -148,7 +179,7 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         addView(keys, LayoutParams(1, 1))
         view = ScreenView(activity)
         addView(view, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        pcKeys = buildPcKeys()
+        pcKeys = KeysPanel(activity, holder, prefs, { pipe.backlog > 2 }, { showPhoneKeyboard() }, { closeSpecialKeys() })
         addView(pcKeys)
         Ui.fitSystemBars(this)
     }
@@ -164,24 +195,79 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             current = this
             running = true
             thread(name = "pclink-video") { decodeLoop() }
+            post(beat)
             restart()
         } else {
             activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             view.snapshot(force = true)
+            removeCallbacks(beat)
+            letGo()
+            pcKeys.show(KeysPanel.Mode.HIDDEN)
+            view.warn(null)
+            pipe.useLink()
             if (current === this) current = null
             running = false
             frames.clear()
             val id = streamId
             streamId = 0
-            rtc?.let { r -> rtc = null; control.execute { r.stop(); try { LinkService.current?.post("rtc.stop", JSONObject()) } catch (_: Exception) {} } }
-            LinkService.current?.let { l -> control.execute { try { l.post("screen.stop", jsonOf("stream_id" to id)) } catch (_: Exception) {} } }
+            rtc?.let { r -> control.execute { sent(); rtc = null; r.stop(); try { LinkService.current?.post("rtc.stop", JSONObject()) } catch (_: Exception) {} } }
+            LinkService.current?.let { l -> control.execute { sent(); try { l.post("screen.stop", jsonOf("stream_id" to id)) } catch (_: Exception) {} } }
             activity.currentFocus?.let { activity.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
         }
     }
 
     /** The connection changed (reconnect, relay switch): restart on the new one. */
     fun onLinkChanged() {
-        if (active && LinkService.current != null && LinkService.current !== link) restart()
+        if (active && LinkService.current != null && LinkService.current !== link) {
+            // The PC let go of everything when the old connection closed.
+            letGo()
+            restart()
+        }
+    }
+
+    /** Nothing stays down on the PC. */
+    private fun letGo() {
+        holder.releaseAll()
+        if (dragging) view.endDrag()
+    }
+
+    /** Waits a moment for taps and keys to go out before the way there closes. */
+    private fun sent() {
+        try { sender.submit {}.get(1, TimeUnit.SECONDS) } catch (_: Exception) {}
+    }
+
+    /** What the PC says about our taps and keys (link reader thread). */
+    private fun onInput(ev: String, data: JSONObject) {
+        post {
+            when (ev) {
+                "input.state" -> view.warn(data.optString("text").takeIf { !data.optBoolean("ok", true) })
+                // It let go of keys we still show (the connection stalled).
+                "input.released" -> holder.releaseAll()
+            }
+        }
+    }
+
+    override fun dispatchApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
+        followKeyboard()
+        return super.dispatchApplyWindowInsets(insets)
+    }
+
+    /**
+     * The phone keyboard came or went: the row of PC keys above it follows.
+     * Before Android 15 the window doesn't always pass that on, so [beat] looks too.
+     */
+    private fun followKeyboard() {
+        if (!active) return
+        val up = phoneKeyboardUp()
+        if (up && keys.hasFocus() && pcKeys.mode == KeysPanel.Mode.HIDDEN) pcKeys.show(KeysPanel.Mode.BAR)
+        if (!up && imeWasUp && pcKeys.mode == KeysPanel.Mode.BAR) closeKeys()
+        imeWasUp = up
+    }
+    private var imeWasUp = false
+
+    private fun closeKeys() {
+        holder.releaseAll()
+        pcKeys.show(KeysPanel.Mode.HIDDEN)
     }
 
     fun destroy() {
@@ -200,6 +286,8 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             if (streamId != id) return@execute
             try {
                 val l = LinkService.await(activity.applicationContext)
+                pipe.useLink()
+                sent()
                 link = l
                 rtc?.let { r -> rtc = null; r.stop() }
                 // Automatic: the direct connection carries the video itself; without
@@ -253,13 +341,15 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         val r = RtcView(activity,
             onSize = { w, h -> post { view.show(Shown(w, h, 0f, 0f, 1f, 1f)) } },
             onCursor = { x, y -> post { view.pointAt(x, y, local = false) } },
+            onAck = { n -> pipe.onAck(n) },
             onPath = { p -> post { pathLabel.text = "Connection: $p" } },
-            onFailed = { post { if (active && rtc != null) { Ui.toast(activity, "WebRTC dropped: using the tunnel"); rtc?.let { old -> rtc = null; control.execute { old.stop() } }; restart() } } },
+            onFailed = { post { if (active && rtc != null) { Ui.toast(activity, "WebRTC dropped: using the tunnel"); pipe.useLink(); rtc?.let { old -> rtc = null; control.execute { old.stop() } }; restart() } } },
         )
         try {
             val res = r.start(l, mon, texture)
             if (!r.awaitConnected(RtcView.CONNECT_MS) || streamId != id) error("no WebRTC connection")
             rtc = r
+            pipe.useChannel(res.optBoolean("input_ack")) { l.request("ping", timeoutMs = 5_000) }
             activity.runOnUiThread {
                 monitors = res.optInt("monitors", 1).coerceAtLeast(1)
                 monitor = res.optInt("monitor", monitor)
@@ -372,20 +462,12 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
     }
 
     private fun input(vararg pairs: Pair<String, Any?>) {
-        val args = jsonOf(*pairs)
-        if (rtc?.send("input", args) == true) return
-        val l = LinkService.current ?: return
-        sender.execute { l.post("input", args) }
+        pipe.send("input" to jsonOf(*pairs))
     }
 
     private fun key(key: String, vararg mods: String) {
-        // Any modifiers held on the PC keys panel go with this key, then let go.
-        val all = (mods.toList() + heldMods).distinct()
-        if (heldMods.isNotEmpty()) {
-            heldMods.clear()
-            activity.runOnUiThread { refreshMods() }
-        }
-        input("kind" to "key", "key" to key, "modifiers" to org.json.JSONArray(all))
+        // Whatever is held on the PC keys goes with it.
+        holder.tap(key, *mods)
     }
 
     private fun imm() = activity.getSystemService(InputMethodManager::class.java)
@@ -400,16 +482,18 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
 
     /** Back: closes the PC keys if they're open. True when it did. */
     fun closeSpecialKeys(): Boolean {
-        if (pcKeys.visibility != VISIBLE) return false
-        pcKeys.visibility = GONE
-        heldMods.clear(); refreshMods()
+        if (pcKeys.mode != KeysPanel.Mode.KEYS) return false
+        closeKeys()
         return true
     }
 
     private fun showPhoneKeyboard() {
-        pcKeys.visibility = GONE
+        // Ctrl & co. tapped on the PC keys stay on for what's typed next.
+        pcKeys.show(KeysPanel.Mode.BAR)
         keys.requestFocus()
         imm().showSoftInput(keys, 0)
+        // No keyboard came up (or a real one is attached): no row for it either.
+        postDelayed({ if (pcKeys.mode == KeysPanel.Mode.BAR && !phoneKeyboardUp()) closeKeys() }, 3_000)
     }
 
     /**
@@ -418,58 +502,23 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
      */
     private fun switchKeyboard() {
         when {
-            pcKeys.visibility == VISIBLE -> showPhoneKeyboard()
+            pcKeys.mode == KeysPanel.Mode.KEYS -> showPhoneKeyboard()
             phoneKeyboardUp() -> {
+                pcKeys.show(KeysPanel.Mode.KEYS)
                 imm().hideSoftInputFromWindow(keys.windowToken, 0)
-                pcKeys.visibility = VISIBLE
             }
             else -> showPhoneKeyboard()
         }
     }
 
-    private fun refreshMods() {
-        for ((m, b) in modButtons) {
-            val on = m in heldMods
-            b.text = (if (on) "\u25CF " else "") + m.replaceFirstChar { it.uppercase() }
-            b.alpha = if (on) 1f else 0.85f
-        }
-    }
-
     private fun reloadShortcut() = Ui.button(activity, "C-S-R") {
-        // This fixed chord must not pick up a latched Alt or Win.
-        heldMods.clear()
-        refreshMods()
+        // This fixed chord must not pick up a held Alt or Win.
+        holder.releaseAll()
         key("r", "ctrl", "shift")
     }.apply {
         contentDescription = "Ctrl+Shift+R"
         tooltipText = contentDescription
         setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
-    }
-
-    private fun buildPcKeys(): LinearLayout {
-        fun k(label: String, name: String) = Ui.button(activity, label) { key(name) }.apply { compact() }
-        fun mod(name: String) = Ui.button(activity, name.replaceFirstChar { it.uppercase() }) {
-            if (!heldMods.remove(name)) heldMods.add(name)
-            refreshMods()
-        }.apply { compact(); modButtons[name] = this }
-        val rows = listOf(
-            k("Esc", "esc"), k("F1", "f1"), k("F2", "f2"), k("F3", "f3"), k("F4", "f4"), k("F5", "f5"), k("F6", "f6"),
-            k("F7", "f7"), k("F8", "f8"), k("F9", "f9"), k("F10", "f10"), k("F11", "f11"), k("F12", "f12"), k("Del", "delete"),
-            k("Tab", "tab"), k("Home", "home"), k("End", "end"), k("PgUp", "pageup"), k("PgDn", "pagedown"), k("Ins", "insert"), k("\u232B", "backspace"),
-            mod("ctrl"), mod("alt"), mod("shift"), mod("win"), k("\u2191", "up"), k("Enter", "enter"),
-            Ui.button(activity, "abc") { showPhoneKeyboard() }.apply { compact() },
-        )
-        val bottom = listOf(
-            k("Space", "space"), Ui.button(activity, "\u2715") { pcKeys.visibility = GONE; heldMods.clear(); refreshMods() }.apply { compact() },
-            k("PrtSc", "printscreen"), k("\u2190", "left"), k("\u2193", "down"), k("\u2192", "right"),
-            reloadShortcut().apply { compact(); text = "Ctrl+\nShift+R" },
-            Ui.button(activity, "Ctrl+Alt+Del") { key("delete", "ctrl", "alt") }.apply { compact() },
-        )
-        return Ui.grid(activity, rows, perRow = 7).apply {
-            addView(Ui.grid(activity, bottom, perRow = bottom.size))
-            visibility = GONE
-            setBackgroundColor(Color.rgb(24, 24, 24))
-        }
     }
 
     /** Top-bar button: as short as the text allows. */
@@ -483,27 +532,17 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         }
     }
 
-    private fun Button.compact() {
-        minHeight = 0; minimumHeight = 0
-        textSize = 13f
-        setPadding(0, Ui.dp(context, 8), 0, Ui.dp(context, 8))
-    }
-
-    /** The newest drag position not yet sent: a slow link gets the latest, not a backlog. */
-    private val pendingMove = java.util.concurrent.atomic.AtomicReference<JSONObject?>(null)
-
     private fun pointer(action: String, fx: Float, fy: Float, dy: Int = 0) {
         // Show the pointer where the finger is right away; the PC's own
         // position takes over again once the video catches up.
         if (action != "scroll") view.pointAt(fx, fy, local = true)
-        val args = jsonOf("monitor" to monitor, "x" to fx, "y" to fy, "action" to action, "dy" to dy)
-        if (rtc?.send("screen.pointer", args) == true) return
-        val l = LinkService.current ?: return
-        if (action == "move") {
-            if (pendingMove.getAndSet(args) == null) sender.execute { pendingMove.getAndSet(null)?.let { l.post("screen.pointer", it) } }
-            return
-        }
-        sender.execute { l.post("screen.pointer", args) }
+        // `hold`: we keep telling the PC the button is down, so it may let go when we go quiet.
+        val msg = "screen.pointer" to jsonOf("monitor" to monitor, "x" to fx, "y" to fy, "action" to action, "dy" to dy, "hold" to true)
+        if (action == "move") return pipe.sendLatest(msg)
+        pipe.send(msg)
+        if (action == "down" || action == "up") dragging = action == "down"
+        // Ctrl+click and the like: a tapped Ctrl was for this click.
+        if (action != "down" && action != "scroll") holder.acted()
     }
 
     /**
@@ -549,6 +588,8 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         private var restore: FloatArray? = null
         /** Zoom and pan when the keyboard opened: put back when it closes. */
         private var beforeKeyboard: FloatArray? = null
+        /** Phone pixels per PC pixel while a keyboard is open, whatever its height. */
+        private var keyboardZoom = 1f
         /** The phone keyboard (or anything else) has shortened the view. */
         val keyboardUp: Boolean get() = beforeKeyboard != null
         init {
@@ -562,6 +603,39 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { surface?.release(); surface = null; return true }
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
+        }
+
+        /** Why taps and keys do nothing, over the top of the picture. */
+        private val warning = Ui.text(ctx, "", 14f, bold = true).apply {
+            val p = Ui.dp(ctx, 10)
+            setPadding(p, p, p, p)
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(Color.rgb(176, 32, 48)); cornerRadius = p.toFloat() }
+            accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = GONE
+        }
+        private var warnedAt = 0L
+        private val unwarn = Runnable { warning.visibility = GONE }
+
+        fun warn(text: String?) {
+            removeCallbacks(unwarn)
+            if (text != null) {
+                if (warning.parent == null) addView(warning, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply { topMargin = Ui.dp(context, 8) })
+                warning.text = text
+                warning.bringToFront()
+                if (warning.visibility != VISIBLE) warnedAt = SystemClock.uptimeMillis()
+                warning.visibility = VISIBLE
+            } else {
+                // Long enough to read, also when it lasted a moment.
+                postDelayed(unwarn, (warnedAt + 4_000 - SystemClock.uptimeMillis()).coerceAtLeast(0))
+            }
+        }
+
+        /** The finger is as good as gone: button up where it was last. */
+        fun endDrag() {
+            pressed = false
+            held = false
+            pointer("up", ptrX.coerceIn(0f, 1f), ptrY.coerceIn(0f, 1f))
         }
 
         fun setMonitorSize(w: Int, h: Int) {
@@ -688,10 +762,9 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
             // Same width, shorter: the keyboard opened. Taller again: it closed,
             // so go back to exactly the view from before it opened.
-            if (w == ow && oh > 0 && h < oh && beforeKeyboard != null && mw > 0) {
-                // The keyboard is still sliding up: keep the same on-screen zoom.
-                val oldFit = minOf(ow / mw.toFloat(), oh / mh.toFloat())
-                scale = (scale * oldFit / fit()).coerceIn(1f, MAX_ZOOM)
+            if (w == ow && mw > 0 && beforeKeyboard?.let { h < it[3] } == true) {
+                // Still sliding, or another keyboard: keep the same on-screen zoom.
+                scale = (keyboardZoom / fit()).coerceIn(1f, MAX_ZOOM)
                 apply()
                 return
             }
@@ -701,7 +774,8 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
                     // Stay exactly as zoomed in as before: the shorter view would
                     // otherwise shrink the fit (in landscape) and with it the zoom.
                     val oldFit = minOf(ow / mw.toFloat(), oh / mh.toFloat())
-                    scale = (scale * oldFit / fit()).coerceIn(1f, MAX_ZOOM)
+                    keyboardZoom = scale * oldFit
+                    scale = (keyboardZoom / fit()).coerceIn(1f, MAX_ZOOM)
                     // Keep the spot last touched (usually the text box) in view,
                     // a little above the keyboard.
                     val y = if (lastTouchY >= 0f) lastTouchY else oh / 2f
@@ -785,11 +859,12 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
             val l = LinkService.current ?: return
             val args = jsonOf("stream_id" to streamId, "revision" to ++revision,
                 "x" to x0, "y" to y0, "w" to (x1 - x0), "h" to (y1 - y0))
-            sender.execute { try { l.request("screen.viewport", args, 5_000) } catch (_: Exception) {} }
+            control.execute { try { l.request("screen.viewport", args, 5_000) } catch (_: Exception) {} }
         }
 
         private fun moved() {
             apply()
+            keyboardZoom = fit() * scale
             removeCallbacks(settle)
             postDelayed(settle, 150)
         }
@@ -931,6 +1006,12 @@ class ScreenPanel(private val activity: Activity) : LinearLayout(activity) {
         /** `screen.video` events from the PC. */
         fun dispatch(data: JSONObject) {
             current?.onVideo(data)
+        }
+
+        /** `input.*` events from the PC; false when no live screen is open. */
+        fun dispatchInput(ev: String, data: JSONObject): Boolean {
+            current?.onInput(ev, data) ?: return false
+            return true
         }
     }
 }

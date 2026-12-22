@@ -38,6 +38,8 @@ class RtcView(
     private val onSize: (Int, Int) -> Unit,
     /** The PC's pointer, as fractions of the monitor. */
     private val onCursor: (Float, Float) -> Unit,
+    /** The PC got the input with this number (and all before it). */
+    private val onAck: (Long) -> Unit,
     /** "WebRTC (direct)" or "WebRTC (via server)". */
     private val onPath: (String) -> Unit,
     /** The connection failed after it was up. */
@@ -148,6 +150,7 @@ class RtcView(
             override fun onMessage(b: DataChannel.Buffer) {
                 val bytes = ByteArray(b.data.remaining()).also { b.data.get(it) }
                 val m = try { JSONObject(String(bytes)) } catch (_: Exception) { return }
+                if (m.has("ack")) return onAck(m.optLong("ack"))
                 val c = m.optJSONArray("cursor") ?: return
                 onCursor(c.optDouble(0).toFloat(), c.optDouble(1).toFloat())
             }
@@ -174,7 +177,7 @@ class RtcView(
         val d = dc ?: return false
         if (stopped || d.state() != DataChannel.State.OPEN) return false
         val bytes = jsonOf("op" to op, "args" to args).toString().toByteArray()
-        return d.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        return try { d.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false)) } catch (_: Exception) { false }
     }
 
     /** Ends the session and lets go of the panel's video view. Blocking. */

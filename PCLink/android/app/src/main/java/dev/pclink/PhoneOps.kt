@@ -129,6 +129,8 @@ class PhoneOps(private val ctx: Context) {
             "clip.changed" -> if (prefs.syncClipboard) setClipboard(data.optString("text"))
             "task.event" -> ClaudeActivity.dispatch(data)
             "screen.video" -> ScreenPanel.dispatch(data)
+            // From the touchpad page: Windows ignores the taps and keys.
+            "input.state" -> if (!data.optBoolean("ok", true)) Ui.toast(ctx, data.optString("text"))
             // Answered elsewhere (the task chat or the PC dashboard).
             "ask.cancel" -> {
                 val task = data.optLong("task")

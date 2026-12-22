@@ -212,7 +212,7 @@ fn pc_tool(name: &str, args: &Value) -> Option<Result<Vec<Value>>> {
         "click" => (|| {
             let (x, y) = to_screen(args, "x", "y")?;
             platform::set_cursor(x, y)?;
-            platform::input_blocking(InputCmd::Click {
+            crate::input::blocking(InputCmd::Click {
                 button: args["button"].as_str().unwrap_or("left").into(),
                 double: args["double"].as_bool().unwrap_or(false),
             })?;
@@ -227,28 +227,28 @@ fn pc_tool(name: &str, args: &Value) -> Option<Result<Vec<Value>>> {
             let (x1, y1) = to_screen(args, "from_x", "from_y")?;
             let (x2, y2) = to_screen(args, "to_x", "to_y")?;
             platform::set_cursor(x1, y1)?;
-            platform::input_blocking(InputCmd::Button { button: "left".into(), down: true })?;
+            crate::input::blocking(InputCmd::Button { button: "left".into(), down: true })?;
             // Move in steps so apps register a drag, not a jump.
             for i in 1..=12 {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 platform::set_cursor(x1 + (x2 - x1) * i / 12, y1 + (y2 - y1) * i / 12)?;
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
-            platform::input_blocking(InputCmd::Button { button: "left".into(), down: false })?;
+            crate::input::blocking(InputCmd::Button { button: "left".into(), down: false })?;
             Ok(text("dragged".into()))
         })(),
         "scroll" => (|| {
             let (x, y) = to_screen(args, "x", "y")?;
             platform::set_cursor(x, y)?;
             let amount = args["amount"].as_i64().unwrap_or(3) as i32;
-            platform::input_blocking(InputCmd::Scroll { dx: 0, dy: amount })?;
+            crate::input::blocking(InputCmd::Scroll { dx: 0, dy: amount })?;
             Ok(text("scrolled".into()))
         })(),
         "type_text" => done(
             args["text"]
                 .as_str()
                 .ok_or_else(|| anyhow!("missing text"))
-                .and_then(|t| platform::input_blocking(InputCmd::Text(t.into()))),
+                .and_then(|t| crate::input::blocking(InputCmd::Text(t.into()))),
             "typed",
         ),
         "key" => done(
@@ -256,7 +256,7 @@ fn pc_tool(name: &str, args: &Value) -> Option<Result<Vec<Value>>> {
                 .as_str()
                 .ok_or_else(|| anyhow!("missing keys"))
                 .and_then(parse_keys)
-                .and_then(platform::input_blocking),
+                .and_then(crate::input::blocking),
             "pressed",
         ),
         "launch" => done(

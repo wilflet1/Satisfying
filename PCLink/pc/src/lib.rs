@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod config;
 pub mod files;
+pub mod input;
 pub mod link;
 pub mod platform;
 pub mod proto;

@@ -26,6 +26,10 @@ struct Incoming {
 }
 
 pub struct Link {
+    /// Tells connections apart, also two of the same device.
+    pub uid: u64,
+    /// The number of the last input message done (see input.rs).
+    pub last_input: Mutex<u64>,
     pub device_id: String,
     pub device_name: String,
     pub peer: SocketAddr,
@@ -47,8 +51,11 @@ impl Link {
         peer: SocketAddr,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Self {
+        static UID: AtomicU64 = AtomicU64::new(1);
         let (close_tx, _) = watch::channel(false);
         Self {
+            uid: UID.fetch_add(1, Ordering::Relaxed),
+            last_input: Mutex::new(0),
             device_id,
             device_name,
             peer,
@@ -100,6 +107,11 @@ impl Link {
 
     pub async fn event(&self, ev: &str, data: Value) -> Result<()> {
         self.send_json(json!({"t": "ev", "ev": ev, "data": data})).await
+    }
+
+    /// Sends an event from a plain thread, without waiting; dropped when the queue is full.
+    pub fn try_event(&self, ev: &str, data: Value) {
+        let _ = self.tx.try_send(proto::encode_json(&json!({"t": "ev", "ev": ev, "data": data})));
     }
 
     /// Sends a request to the phone and waits for its response.

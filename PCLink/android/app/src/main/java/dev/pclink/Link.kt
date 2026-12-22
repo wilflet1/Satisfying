@@ -90,6 +90,10 @@ class Link private constructor(
 
     val pcName: String get() = welcome.optString("pc_name", "PC")
     val isOpen: Boolean get() = !closed.get()
+    /** The PC knows keys going down and up, not just whole keypresses. */
+    val holdsKeys: Boolean by lazy {
+        welcome.optJSONArray("features")?.let { f -> (0 until f.length()).any { f.optString(it) == "input.hold" } } ?: false
+    }
     /** Connected through the internet relay rather than directly. */
     val viaRelay: Boolean get() = host == Relay.LOCAL_HOST
     /** Through the slow HTTPS relay (not the fast pipe or a UDP tunnel): keep video light there. */
@@ -233,8 +237,12 @@ class Link private constructor(
                 val ev = msg.optString("ev")
                 val data = msg.optJSONObject("data") ?: JSONObject()
                 // Video frames must stay in order and only get queued: hand them over right here.
-                if (ev == "screen.video") ScreenPanel.dispatch(data)
-                else workers.execute { handler?.onEvent(this, ev, data) }
+                when {
+                    ev == "screen.video" -> ScreenPanel.dispatch(data)
+                    // "Blocked" and "works again" must stay in order too.
+                    ev.startsWith("input.") && ScreenPanel.dispatchInput(ev, data) -> {}
+                    else -> workers.execute { handler?.onEvent(this, ev, data) }
+                }
             }
             "xfer_end" -> onXferEnd(msg)
             "ping" -> try {

@@ -1,9 +1,9 @@
-use super::InputCmd;
+use super::{Blocked, InputCmd, SendFailed};
 use crate::audio::{to_i16_stereo, AudioFormat};
 use anyhow::{anyhow, bail, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
 // Notifications
@@ -37,80 +37,169 @@ pub fn shell_execute(target: &str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Keyboard and mouse. Enigo is driven from one dedicated thread.
+// Keyboard and mouse, driven from the input thread (see input.rs).
 
-type InputJob = (InputCmd, mpsc::Sender<Result<()>>);
-
-fn input_thread() -> &'static Mutex<mpsc::Sender<InputJob>> {
-    static TX: OnceLock<Mutex<mpsc::Sender<InputJob>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<InputJob>();
-        std::thread::Builder::new()
-            .name("pclink-input".into())
-            .spawn(move || {
-                use enigo::{Enigo, Settings};
-                let mut enigo = match Enigo::new(&Settings::default()) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        for (_, reply) in rx {
-                            let _ = reply.send(Err(anyhow!("input unavailable: {e:?}")));
-                        }
-                        return;
-                    }
-                };
-                for (cmd, reply) in rx {
-                    let _ = reply.send(run_input(&mut enigo, cmd));
-                }
-            })
-            .expect("input thread");
-        Mutex::new(tx)
-    })
+pub struct InputSink {
+    enigo: std::result::Result<enigo::Enigo, String>,
 }
 
-fn run_input(e: &mut enigo::Enigo, cmd: InputCmd) -> Result<()> {
-    use enigo::{Axis, Coordinate, Direction, Keyboard, Mouse};
-    let err = |x: enigo::InputError| anyhow!("{x:?}");
+impl InputSink {
+    /// On the input thread.
+    pub fn new() -> Self {
+        // Other work can keep every core busy: a tap shouldn't wait for it.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        Self { enigo: enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| format!("{e:?}")) }
+    }
+}
+
+impl crate::input::Sink for InputSink {
+    fn run(&mut self, cmd: &InputCmd) -> Result<()> {
+        if let InputCmd::MoveTo { x, y } = cmd {
+            return set_cursor(*x, *y).map_err(|_| SendFailed("the pointer can't be moved").into());
+        }
+        let e = self.enigo.as_mut().map_err(|e| anyhow!("input unavailable: {e}"))?;
+        run_input(e, cmd)
+    }
+
+    fn blocked(&mut self, at: Option<(i32, i32)>) -> Option<Blocked> {
+        input_blocked(at)
+    }
+
+    fn needs_shift(&self, key: &str) -> bool {
+        char_key(key).is_some_and(|(_, shift)| shift)
+    }
+}
+
+fn run_input(e: &mut enigo::Enigo, cmd: &InputCmd) -> Result<()> {
+    use enigo::{Axis, Coordinate, Direction, InputError, Keyboard, Mouse};
+    let err = |x: InputError| -> anyhow::Error {
+        match x {
+            InputError::Simulate(why) => SendFailed(why).into(),
+            x => anyhow!("{x:?}"),
+        }
+    };
+    let direction = |down: bool| if down { Direction::Press } else { Direction::Release };
     match cmd {
-        InputCmd::Move { dx, dy } => e.move_mouse(dx, dy, Coordinate::Rel).map_err(err)?,
+        InputCmd::Move { dx, dy } => e.move_mouse(*dx, *dy, Coordinate::Rel).map_err(err)?,
         InputCmd::Click { button, double } => {
-            let b = mouse_button(&button)?;
+            let b = mouse_button(button)?;
             e.button(b, Direction::Click).map_err(err)?;
-            if double {
+            if *double {
                 e.button(b, Direction::Click).map_err(err)?;
             }
         }
-        InputCmd::Button { button, down } => e
-            .button(
-                mouse_button(&button)?,
-                if down { Direction::Press } else { Direction::Release },
-            )
-            .map_err(err)?,
+        InputCmd::Button { button, down } => e.button(mouse_button(button)?, direction(*down)).map_err(err)?,
         InputCmd::Scroll { dx, dy } => {
-            if dy != 0 {
-                e.scroll(dy, Axis::Vertical).map_err(err)?;
+            if *dy != 0 {
+                e.scroll(*dy, Axis::Vertical).map_err(err)?;
             }
-            if dx != 0 {
-                e.scroll(dx, Axis::Horizontal).map_err(err)?;
+            if *dx != 0 {
+                e.scroll(*dx, Axis::Horizontal).map_err(err)?;
             }
         }
-        InputCmd::Text(t) => e.text(&t).map_err(err)?,
-        InputCmd::Key { key, modifiers } => {
-            let mods: Vec<enigo::Key> = modifiers
-                .iter()
-                .map(|m| named_key(m))
-                .collect::<Result<_>>()?;
-            let k = named_key(&key)?;
-            for m in &mods {
-                e.key(*m, Direction::Press).map_err(err)?;
+        InputCmd::Text(t) => e.text(t).map_err(err)?,
+        InputCmd::KeyState { key, down } => match (named_key(key)?, char_key(key)) {
+            (enigo::Key::Unicode(_), Some((vk, _))) => e.key(enigo::Key::Other(vk as u32), direction(*down)).map_err(err)?,
+            // The PC's layout has no such key: type the character instead.
+            (enigo::Key::Unicode(_), None) => {
+                if *down {
+                    e.text(key).map_err(err)?;
+                }
             }
-            let r = e.key(k, Direction::Click).map_err(err);
-            for m in mods.iter().rev() {
-                let _ = e.key(*m, Direction::Release);
-            }
-            r?;
-        }
+            (k, _) => e.key(k, direction(*down)).map_err(err)?,
+        },
+        InputCmd::Key { .. } | InputCmd::MoveTo { .. } => bail!("handled before it gets here"),
     }
     Ok(())
+}
+
+/// The key a character is on, and whether it needs Shift, in the keyboard
+/// layout of the window that will get it.
+fn char_key(name: &str) -> Option<(u8, bool)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut chars = name.chars();
+    let (c, None) = (chars.next()?, chars.next()) else { return None };
+    let c = u16::try_from(c as u32).ok()?;
+    let r = unsafe { VkKeyScanExW(c, GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None))) };
+    // AltGr characters (Ctrl+Alt) are typed as text.
+    (r >= 0 && r >> 8 <= 1).then_some((r as u8, r >> 8 == 1))
+}
+
+/// Windows drops input from a normal program to one with more rights (UIPI),
+/// often without an error, and to its secure desktop.
+fn input_blocked(at: Option<(i32, i32)>) -> Option<Blocked> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT};
+    if on_secure_desktop() {
+        return Some(Blocked { reason: "secure", ..Default::default() });
+    }
+    let mine = integrity(std::process::id()).ok()?;
+    let front = unsafe { GetForegroundWindow() };
+    let under = at.map(|(x, y)| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) });
+    [Some(front), under]
+        .into_iter()
+        .flatten()
+        .find(|h| !h.is_invalid() && outranks(window_pid(*h), mine))
+        .map(|h| Blocked { reason: "elevated", window: window_title(h), process: process_name(h) })
+}
+
+/// The lock screen and administrator prompts are on a desktop of their own.
+fn on_secure_desktop() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::*;
+    unsafe {
+        // Normal programs may not even open it.
+        let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return true };
+        let mut name = [0u16; 64];
+        let size = std::mem::size_of_val(&name) as u32;
+        let ok = GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(name.as_mut_ptr() as *mut _), size, None).is_ok();
+        let _ = CloseDesktop(d);
+        ok && String::from_utf16_lossy(&name).trim_end_matches('\0').eq_ignore_ascii_case("winlogon")
+    }
+}
+
+fn window_pid(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Whether a process has more rights than the integrity level `mine`. One that
+/// doesn't even let us look has.
+fn outranks(pid: u32, mine: u32) -> bool {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    match integrity(pid) {
+        Ok(i) => i > mine,
+        Err(e) => e.code() == E_ACCESSDENIED,
+    }
+}
+
+/// A process's integrity level: 0x2000 for normal programs, 0x3000 as administrator.
+fn integrity(pid: u32) -> windows::core::Result<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened?;
+        // A TOKEN_MANDATORY_LABEL followed by its SID (u64s for the alignment).
+        let mut buf = [0u64; 16];
+        let mut len = 0;
+        let size = std::mem::size_of_val(&buf) as u32;
+        let got = GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr() as *mut _), size, &mut len);
+        let _ = CloseHandle(token);
+        got?;
+        let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let last = (*GetSidSubAuthorityCount(sid)).saturating_sub(1);
+        Ok(*GetSidSubAuthority(sid, last as u32))
+    }
 }
 
 fn mouse_button(name: &str) -> Result<enigo::Button> {
@@ -164,17 +253,6 @@ fn named_key(name: &str) -> Result<enigo::Key> {
             }
         }
     })
-}
-
-/// Queues an input event without waiting for it to run. Events run in
-/// the order they're queued.
-pub fn input_queue(cmd: InputCmd) -> Result<()> {
-    let (tx, _rx) = mpsc::channel();
-    input_thread()
-        .lock()
-        .unwrap()
-        .send((cmd, tx))
-        .map_err(|_| anyhow!("input thread stopped"))
 }
 
 /// Seconds since the last keyboard/mouse input.
@@ -712,7 +790,7 @@ fn focus(h: HWND) {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        let _ = input_blocking(InputCmd::Key { key: "alt".into(), modifiers: vec![] });
+        let _ = crate::input::blocking(InputCmd::Key { key: "alt".into(), modifiers: vec![] });
         let _ = SetForegroundWindow(h);
         let _ = BringWindowToTop(h);
     }
@@ -758,17 +836,6 @@ pub fn window_action(id: u64, action: &str, monitor: Option<usize>) -> Result<()
 
 pub fn set_cursor(x: i32, y: i32) -> Result<()> {
     unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y).context("moving the cursor") }
-}
-
-/// Runs an input event and waits for it to finish.
-pub fn input_blocking(cmd: InputCmd) -> Result<()> {
-    let (tx, rx) = mpsc::channel();
-    input_thread()
-        .lock()
-        .unwrap()
-        .send((cmd, tx))
-        .map_err(|_| anyhow!("input thread stopped"))?;
-    rx.recv().map_err(|_| anyhow!("input thread stopped"))?
 }
 
 /// Opens an app, file, folder or URL, with optional arguments.
@@ -906,6 +973,27 @@ mod key_name_tests {
             "pageup", "pagedown", "insert", "backspace", "up", "down", "left", "right", "enter", "space", "printscreen", "c",
         ] {
             assert!(super::named_key(k).is_ok(), "{k}");
+        }
+    }
+
+    #[test]
+    fn characters_map_to_keys() {
+        for c in 'a'..='z' {
+            assert_eq!(super::char_key(&c.to_string()), Some((c.to_ascii_uppercase() as u8, false)));
+        }
+        assert_eq!(super::char_key("C"), Some((b'C', true)));
+        assert_eq!(super::char_key("enter"), None);
+        assert_eq!(super::char_key("\u{4e2d}"), None);
+    }
+
+    /// Only looks: nothing is sent to the desktop.
+    #[test]
+    fn knows_its_own_integrity() {
+        let mine = super::integrity(std::process::id()).unwrap();
+        assert!(mine >= 0x1000, "{mine:#x}");
+        println!("mine {mine:#x}, blocked now: {:?}", super::input_blocked(None));
+        for w in super::list_windows() {
+            println!("{:x?} {}", super::integrity(super::window_pid(super::hwnd(w.id))), w.process);
         }
     }
 }

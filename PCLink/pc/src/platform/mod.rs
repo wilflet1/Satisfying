@@ -27,6 +27,45 @@ pub enum InputCmd {
     /// A named key ("enter", "backspace", "esc", "up", ...) with optional
     /// modifiers ("ctrl", "shift", "alt", "win").
     Key { key: String, modifiers: Vec<String> },
+    /// One key going down or coming up.
+    KeyState { key: String, down: bool },
+    /// The pointer to a virtual-desktop position.
+    MoveTo { x: i32, y: i32 },
+}
+
+/// The system refused an input event.
+#[derive(Debug)]
+pub struct SendFailed(pub &'static str);
+
+impl std::fmt::Display for SendFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SendFailed {}
+
+/// Why input doesn't reach what's on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Blocked {
+    /// "elevated", "secure" (lock screen or administrator prompt) or "failed".
+    pub reason: &'static str,
+    pub window: String,
+    pub process: String,
+}
+
+impl Blocked {
+    /// The message for the user.
+    pub fn text(&self) -> String {
+        match self.reason {
+            "elevated" => {
+                let name = if self.window.is_empty() { &self.process } else { &self.window };
+                format!("{name} runs as administrator, so Windows ignores taps and keys from here. Close or minimise it on the PC.")
+            }
+            "secure" => "The PC shows its lock screen or an administrator prompt, which can't be controlled from here.".into(),
+            _ => "Windows refused that tap or key.".into(),
+        }
+    }
 }
 
 /// A display, in virtual-desktop pixels.

@@ -9,8 +9,22 @@ pub fn notify(title: &str, body: &str) {
     tracing::info!(target: "notify", "{title}: {body}");
 }
 
-pub fn input_queue(_cmd: InputCmd) -> Result<()> {
-    bail!("remote input is only supported on Windows")
+pub struct InputSink;
+
+impl InputSink {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl crate::input::Sink for InputSink {
+    fn run(&mut self, _cmd: &InputCmd) -> Result<()> {
+        bail!("remote input is only supported on Windows")
+    }
+
+    fn blocked(&mut self, _at: Option<(i32, i32)>) -> Option<super::Blocked> {
+        None
+    }
 }
 
 pub fn sys(cmd: &str) -> Result<()> {
@@ -124,10 +138,6 @@ pub fn window_action(_id: u64, _action: &str, _monitor: Option<usize>) -> Result
 }
 
 pub fn set_cursor(_x: i32, _y: i32) -> Result<()> {
-    windows_only()
-}
-
-pub fn input_blocking(_cmd: InputCmd) -> Result<()> {
     windows_only()
 }
 

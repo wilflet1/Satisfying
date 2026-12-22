@@ -267,6 +267,7 @@ impl Agent {
         for l in self.connected_links() {
             l.close();
         }
+        crate::input::release_all();
     }
 
     // ------------------------------------------------------------------
@@ -539,28 +540,6 @@ impl Agent {
 
     // ------------------------------------------------------------------
     // Requests from the phone
-
-    /// Requests that must run in arrival order (typed text then Enter,
-    /// mouse moves). They're queued to the input thread without waiting,
-    /// so the touchpad never stalls on a round trip.
-    pub fn handle_inline(&self, op: &str, args: &Value) -> Option<Result<Value>> {
-        // Pointer events must stay in order (down, moves, up): handled right
-        // here on the reader instead of in a spawned task.
-        if op == "screen.pointer" {
-            return Some(crate::screen::pointer(args));
-        }
-        let cmd = match op {
-            "input" => parse_input(args),
-            "media" => match args["cmd"].as_str() {
-                Some(c @ ("play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute")) => {
-                    Ok(platform::InputCmd::Key { key: c.to_string(), modifiers: vec![] })
-                }
-                other => Err(anyhow!("unknown media command {other:?}")),
-            },
-            _ => return None,
-        };
-        Some(cmd.and_then(platform::input_queue).map(|_| json!({})))
-    }
 
     pub async fn handle_request(self: &Arc<Self>, link: &Arc<Link>, op: &str, args: Value) -> Result<Value> {
         match op {
@@ -1039,7 +1018,7 @@ impl Agent {
 pub fn features() -> Vec<&'static str> {
     let mut f = vec!["files", "clipboard", "notifications", "actions", "url", "claude"];
     if cfg!(windows) {
-        f.extend(["speaker", "input", "media", "sys"]);
+        f.extend(["speaker", "input", "input.hold", "media", "sys"]);
     }
     f
 }
@@ -1053,32 +1032,6 @@ fn req_str(args: &Value, key: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("missing `{key}`"))
-}
-
-fn parse_input(args: &Value) -> Result<platform::InputCmd> {
-    use platform::InputCmd::*;
-    let i = |k: &str| args[k].as_f64().unwrap_or(0.0).round() as i32;
-    Ok(match args["kind"].as_str().unwrap_or("") {
-        "move" => Move { dx: i("dx"), dy: i("dy") },
-        "click" => Click {
-            button: args["button"].as_str().unwrap_or("left").into(),
-            double: args["double"].as_bool().unwrap_or(false),
-        },
-        "button" => Button {
-            button: args["button"].as_str().unwrap_or("left").into(),
-            down: args["down"].as_bool().unwrap_or(false),
-        },
-        "scroll" => Scroll { dx: i("dx"), dy: i("dy") },
-        "text" => Text(req_str(args, "text")?),
-        "key" => Key {
-            key: req_str(args, "key")?,
-            modifiers: args["modifiers"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
-                .unwrap_or_default(),
-        },
-        other => bail!("unknown input kind {other}"),
-    })
 }
 
 pub fn shell_command(command: &str) -> tokio::process::Command {

@@ -49,7 +49,7 @@ arrive: the PC uses odd ids, the phone even ids.
 ### Phone → PC requests
 `status`, `fs.roots`, `fs.list {path}`, `fs.read`, `fs.write`, `xfer.status`,
 `clip.get`, `clip.set {text}`, `open_url {url}`, `open_inbox`,
-`input {kind: move|click|button|scroll|text|key, …}`, `media {cmd}`,
+`input {kind: move|click|button|scroll|text|key|keydown|keyup|hold|release, …}` (see Input), `media {cmd}`,
 `sys {cmd: lock|sleep|hibernate|shutdown|restart|signout|display_off}`,
 `actions.list`, `actions.run {name, wait}`, `speaker.set {on}`, `notify {title, text}`,
 `tasks.list`, `tasks.get {id, since}`, `tasks.start {prompt, resume, ask}`, `tasks.stop {id}`,
@@ -67,7 +67,8 @@ arrive: the PC uses odd ids, the phone even ids.
 Phone → PC: `battery`, `status`, `notif.posted {key, package, app, title, text, time, can_reply, silent}`,
 `notif.removed {key}`, `clip.changed {text}`, `speaker.stopped`.
 PC → phone: `clip.changed {text}`, `action.done {job, name, code, ok, secs, output}`,
-`task.event {id, status, event}`, `ask.cancel {task, approval}` (answered elsewhere; drop that question).
+`task.event {id, status, event}`, `ask.cancel {task, approval}` (answered elsewhere; drop that question),
+`input.state`, `input.released` (see Input).
 
 ## PC screen
 
@@ -121,11 +122,49 @@ replies `{}` to stale stop and viewport requests.
 
 Pointer `x,y` always span the full monitor from 0 to 1, independent of the crop.
 Actions are `move`, `click`, `double`, `right`, `down`, `up`, and `scroll` (with `dy`).
+With `hold:true` the phone promises to repeat that the button is down (see Input).
 
 For older PCs, absent `roi_supported` means the phone should zoom locally,
 assume a full frame and use `w,h` when source dimensions are absent. Older
 phones can omit `stream_id` at start and on subsequent controls. Such streams
 return a null ID and only accept untagged controls.
+
+## Input
+
+The PC does `input`, `media` and `screen.pointer` requests in arrival order.
+
+- `key {key, modifiers[]}` is a whole keypress. Modifiers that are already held
+  stay held.
+- `keydown {key}` / `keyup {key}` press and let go of one key (`ctrl`, `alt`,
+  `shift`, `win`, `left`, `f5`, `c`…). Another `keydown` of a held key is
+  auto-repeat. Only for PCs whose hello reply lists the feature `input.hold`;
+  with older ones the phone sends `key` instead.
+- `hold {keys[], pointer}` lists everything the phone still holds, once a second
+  while there is anything. The PC lets go of what isn't listed. If a listed key
+  isn't down any more it sends the event `input.released {}`, and the phone
+  lets go of everything it shows as held.
+- `release {}` lets go of everything.
+
+Nothing stays down: the PC lets go of a phone's keys (and of a mouse button
+pressed with `hold:true`) 4 s after the phone last mentioned them, and of
+everything at `screen.stop`, `rtc.stop`, when the connection closes and when the
+agent exits. A release that Windows ignored is done again once it listens.
+
+When Windows would ignore the input the PC sends `input.state {ok:false, reason,
+window, process, text}`, again every 3 s of trying, and `{ok:true}` when it works
+again. `reason` is `elevated` (the window in front, or under the pointer, runs
+with more rights than the agent), `secure` (lock screen or administrator
+prompt) or `failed`. `text` is the message for the user. The PC also checks when
+a screen stream starts.
+
+**Over WebRTC** the same requests go as `{op, args}` on the `input` data channel.
+Every request has a number `args.n`, increasing across the channel and the link.
+If the `rtc.offer` reply has `input_ack:true` the PC answers each with `{"ack":n}`
+on the channel. When a number stays unanswered for 1.5 s, or the channel closes,
+the phone sends the unanswered ones again over the link, with the same numbers,
+and continues there. The PC skips a number that isn't higher than the last one it
+did on that connection. Before using the channel the phone waits for the answer
+to a `ping` request, so nothing overtakes what it sent over the link.
 
 ## Speaker stream
 

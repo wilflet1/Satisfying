@@ -69,6 +69,11 @@ class Prefs(context: Context) {
         get() = sp.getString("touch_mode", "mouse") ?: "mouse"
         set(v) = sp.edit().putString("touch_mode", v).apply()
 
+    /** The PC keys show letters and digits too: 1 yes, 0 no, -1 when they fit well. */
+    var keysLetters: Int
+        get() = sp.getInt("keys_letters", -1)
+        set(v) = sp.edit().putInt("keys_letters", v).apply()
+
     val paired: Boolean get() = token.isNotEmpty() && fingerprint.isNotEmpty()
 
     fun rememberHost(host: String) {

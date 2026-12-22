@@ -97,7 +97,9 @@ impl Source {
     }
 }
 
-/// Handles a message from the phone's data channels: `{op, args}`.
+/// Handles a message from the phone's data channels: `{op, args}`. Input is
+/// numbered (`args.n`) and each number acknowledged, so the phone can tell a
+/// dead channel from a quiet one.
 pub type OnInput = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
 /// A running WebRTC screen session.
@@ -193,13 +195,21 @@ pub async fn answer(offer: String, ice: Vec<RTCIceServer>, src: Source, on_input
                 *input_dc.lock().unwrap() = Some(dc.clone());
             }
             Box::pin(async move {
+                let ack_dc = Arc::downgrade(&dc);
                 dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                    let mut ack = None;
                     if let Ok(v) = serde_json::from_slice::<Value>(&msg.data) {
                         if let Some(op) = v["op"].as_str() {
                             on_input(op, &v["args"]);
+                            ack = v["args"]["n"].as_u64();
                         }
                     }
-                    Box::pin(async {})
+                    let dc = ack_dc.clone();
+                    Box::pin(async move {
+                        if let (Some(n), Some(dc)) = (ack, dc.upgrade()) {
+                            let _ = dc.send_text(json!({"ack": n}).to_string()).await;
+                        }
+                    })
                 }));
             })
         }));
@@ -367,13 +377,19 @@ pub async fn offer(agent: Arc<Agent>, link: Arc<Link>, args: &Value) -> Result<V
             vec![]
         }
     };
-    let me = agent.clone();
+    let from = link.clone();
     let on_input: OnInput = Arc::new(move |op: &str, args: &Value| {
-        if let Some(Err(e)) = me.handle_inline(op, args) {
+        if let Err(e) = crate::input::from_phone(&from, op, args) {
             tracing::debug!("[rtc] input {op}: {e:#}");
         }
     });
     let (answer_sdp, session) = answer(sdp, ice, src, on_input).await?;
+    if link.is_closed() {
+        // The phone reconnected meanwhile: leave its newer session alone.
+        session.close().await;
+        return Err(anyhow!("phone disconnected"));
+    }
+    let _ = crate::input::queue(&link, crate::input::Action::Probe);
     let device = link.device_id.clone();
     if let Some(old) = sessions().lock().await.insert(device.clone(), session) {
         old.close().await;
@@ -390,11 +406,12 @@ pub async fn offer(agent: Arc<Agent>, link: Arc<Link>, args: &Value) -> Result<V
             s.close().await;
         }
     });
-    Ok(json!({"sdp": answer_sdp, "w": src.w, "h": src.h, "monitor": m.index, "monitors": crate::platform::monitors().len()}))
+    Ok(json!({"sdp": answer_sdp, "w": src.w, "h": src.h, "monitor": m.index, "monitors": crate::platform::monitors().len(), "input_ack": true}))
 }
 
 /// The `rtc.stop` op.
-pub async fn stop(link: &Link) -> Result<Value> {
+pub async fn stop(link: &Arc<Link>) -> Result<Value> {
+    crate::input::release(link);
     if let Some(s) = sessions().lock().await.remove(&link.device_id) {
         s.close().await;
     }
@@ -457,10 +474,15 @@ a=fmtp:127 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1
         let input = phone.create_data_channel("input", None).await.unwrap();
         let frames = Arc::new(AtomicU32::new(0));
         let cursor_msgs = Arc::new(AtomicU32::new(0));
+        let acked = Arc::new(AtomicU32::new(0));
         {
             let cursor_msgs = cursor_msgs.clone();
-            input.on_message(Box::new(move |_m: DataChannelMessage| {
-                cursor_msgs.fetch_add(1, Ordering::SeqCst);
+            let acked = acked.clone();
+            input.on_message(Box::new(move |m: DataChannelMessage| {
+                match serde_json::from_slice::<Value>(&m.data).unwrap()["ack"].as_u64() {
+                    Some(n) => acked.store(n as u32, Ordering::SeqCst),
+                    None => drop(cursor_msgs.fetch_add(1, Ordering::SeqCst)),
+                }
                 Box::pin(async {})
             }));
         }
@@ -498,11 +520,12 @@ a=fmtp:127 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1
         while frames.load(Ordering::SeqCst) < 10 && t.elapsed() < Duration::from_secs(15) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let _ = input.send_text(json!({"op": "test", "args": {}}).to_string()).await;
+        let _ = input.send_text(json!({"op": "test", "args": {"n": 7}}).to_string()).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         println!("frames {}, cursor messages {}, inputs {}", frames.load(Ordering::SeqCst), cursor_msgs.load(Ordering::SeqCst), got_input.load(Ordering::SeqCst));
         assert!(frames.load(Ordering::SeqCst) >= 10, "ten frames arrive");
         assert_eq!(got_input.load(Ordering::SeqCst), 1, "input reaches the PC");
+        assert_eq!(acked.load(Ordering::SeqCst), 7, "and is acknowledged");
         // (A hidden pointer, e.g. while typing, sends nothing, correctly.)
         if crate::platform::cursor_pos().is_some() {
             assert!(cursor_msgs.load(Ordering::SeqCst) >= 1, "the pointer position reaches the phone");

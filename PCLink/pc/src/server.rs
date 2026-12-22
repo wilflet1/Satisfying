@@ -1,6 +1,7 @@
 //! TLS listener for the phone, and the UDP discovery beacon.
 
 use crate::agent::Agent;
+use crate::input;
 use crate::link::{spawn_writer, Link};
 use crate::proto::{self, Frame, MsgExt};
 use crate::screen::VideoStream;
@@ -106,6 +107,7 @@ where
 
     let result = read_loop(&agent, &link, &mut r).await;
     link.close();
+    input::release(&link);
     agent.detach(&link);
     result
 }
@@ -154,8 +156,15 @@ async fn dispatch(agent: &Arc<Agent>, link: &Arc<Link>, video: &mut VideoStream,
             let inline = match op.as_str() {
                 "screen.start" => Some(video.start(link.clone(), &args)),
                 "screen.viewport" | "screen.stop" => Some(video.control(&op, &args)),
-                _ => agent.handle_inline(&op, &args),
+                _ if input::is_input(&op) => Some(input::from_phone(link, &op, &args)),
+                _ => None,
             };
+            match op.as_str() {
+                // Say straight away when what's in front can't be controlled.
+                "screen.start" => drop(input::queue(link, input::Action::Probe)),
+                "screen.stop" => input::release(link),
+                _ => {}
+            }
             if op.starts_with("screen.") && op != "screen.pointer" {
                 match &inline {
                     Some(Ok(v)) => tracing::info!("{op} {args} -> ok {}", v.to_string().chars().take(200).collect::<String>()),

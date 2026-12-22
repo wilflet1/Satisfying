@@ -27,6 +27,13 @@ class ScreenActivity : Activity() {
         super.onPause()
     }
 
+    @Deprecated("Back closes the PC keys first")
+    override fun onBackPressed() {
+        if (panel.closeSpecialKeys()) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
         panel.destroy()
         super.onDestroy()
